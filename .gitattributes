@@ -1,0 +1,9 @@
+# Нормализация окончаний строк: Go-исходники всегда LF в рабочем дереве и в репозитории.
+# Это делает вывод gofmt/golangci-lint консистентным на Windows (core.autocrlf=true).
+*.go text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sh text eol=lf
+# Для остальных текстовых файлов используем нормализацию по умолчанию.
+* text=auto

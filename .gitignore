@@ -1,0 +1,30 @@
+# IDE and OS files
+/.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local environment files
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+
+# Temporary files and directories
+/tmp/
+.local/
+*.tmp
+
+# Go build and test outputs
+/bin/
+/dist/
+/keepquick
+*.exe
+*.test
+*.prof
+/coverage/
+/coverage.out
+/coverage.html
+/go.work
+/go.work.sum
