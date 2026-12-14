@@ -1,0 +1,207 @@
+// Package command разбирает команды и формирует общие ответы для ботов.
+package command
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"strings"
+
+	"keepquick/internal/domain"
+	"keepquick/internal/usecase"
+)
+
+// Attachment описывает полученное от платформы вложение. Поток открывается при первом чтении.
+type Attachment struct {
+	Name, Format, MIME string
+	Size               int64
+	Open               func(context.Context) (io.ReadCloser, error)
+	Voice              bool
+}
+
+// Request содержит идентичность отправителя и событие платформы.
+type Request struct {
+	Platform                        domain.Platform
+	ExternalID, Text, SourceEventID string
+	Attachment                      *Attachment
+	TextLimit                       int
+}
+
+// Response содержит текстовые части в порядке отправки или файл.
+type Response struct {
+	Parts []string
+	File  *File
+}
+
+// File содержит имя и полное содержимое текстового документа.
+type File struct {
+	Name, Text string
+}
+
+// Users определяет владельца текущего запроса.
+type Users interface {
+	RegisterUser(context.Context, domain.Platform, string) (domain.User, error)
+}
+
+// Uploads принимает записи и тестовые образцы.
+type Uploads interface {
+	UploadMeeting(context.Context, int64, usecase.UploadInput) (usecase.UploadResult, error)
+	UploadSample(context.Context, int64, string, string) (usecase.UploadResult, error)
+}
+
+// Queries читает встречи владельца.
+type Queries interface {
+	ListMeetings(context.Context, int64, int64) (usecase.MeetingPage, error)
+	GetStatus(context.Context, int64, int64) (usecase.StatusView, error)
+	GetMeeting(context.Context, int64, int64) (usecase.MeetingContent, error)
+}
+
+// Searcher ищет встречи владельца по тексту.
+type Searcher interface {
+	SearchMeetings(context.Context, int64, string) ([]usecase.SearchHit, error)
+}
+
+// Chat отвечает на вопрос по материалам владельца.
+type Chat interface {
+	AskQuestion(ctx context.Context, owner, meetingID int64, question string) (usecase.ChatAnswer, error)
+}
+
+// Manager управляет встречей владельца: ручной повтор и удаление.
+type Manager interface {
+	RetryMeeting(ctx context.Context, owner, id int64) (domain.JobStatus, error)
+	DeleteMeeting(ctx context.Context, owner, id int64) error
+}
+
+// Options задаёт лимиты и диагностику обработчика.
+type Options struct {
+	Formats  []string
+	MaxBytes int64
+	Logger   *slog.Logger
+}
+
+// Handler вызывает сценарии от имени владельца.
+type Handler struct {
+	users   Users
+	uploads Uploads
+	queries Queries
+	search  Searcher
+	chats   Chat
+	manager Manager
+	opts    Options
+}
+
+// New собирает общий обработчик команд.
+func New(
+	users Users,
+	uploads Uploads,
+	queries Queries,
+	search Searcher,
+	chats Chat,
+	manager Manager,
+	opts Options,
+) *Handler {
+	return &Handler{
+		users: users, uploads: uploads, queries: queries,
+		search: search, chats: chats, manager: manager, opts: opts,
+	}
+}
+
+// Handle возвращает один ответ на событие платформы.
+func (h *Handler) Handle(ctx context.Context, req Request) Response {
+	user, err := h.users.RegisterUser(ctx, req.Platform, req.ExternalID)
+	if err != nil {
+		return h.failure(req, "registration")
+	}
+	ctx = usecase.WithLogAttrs(ctx, slog.Int64("user_id", user.ID))
+	if req.Attachment != nil && req.Attachment.Voice {
+		return h.load(ctx, req, user.ID, "")
+	}
+	name, arg := parse(req.Text)
+	switch name {
+	case "start":
+		return plain(welcome)
+	case "help":
+		return plain(help)
+	case "load":
+		return h.load(ctx, req, user.ID, arg)
+	case "list":
+		return h.list(ctx, req, user.ID, arg)
+	case "status":
+		return h.status(ctx, req, user.ID, arg)
+	case "get":
+		return h.get(ctx, req, user.ID, arg)
+	case "find":
+		return h.find(ctx, req, user.ID, arg)
+	case "chat":
+		return h.chat(ctx, req, user.ID, arg)
+	case "retry":
+		return h.retry(ctx, req, user.ID, arg)
+	case "delete":
+		return h.delete(ctx, req, user.ID, arg)
+	case "":
+		if req.Attachment != nil {
+			return h.load(ctx, req, user.ID, "")
+		}
+		return plain(help)
+	default:
+		return plain(unknownCommand)
+	}
+}
+
+func (h *Handler) failure(req Request, operation string) Response {
+	if h.opts.Logger != nil {
+		h.opts.Logger.Warn(
+			"bot command failed",
+			"platform",
+			req.Platform,
+			"event_id",
+			req.SourceEventID,
+			"operation",
+			operation,
+		)
+	}
+	return plain(unavailable)
+}
+
+func (h *Handler) load(ctx context.Context, req Request, owner int64, path string) Response {
+	if req.Attachment == nil {
+		if path == "" {
+			return usage("load <path>")
+		}
+		sample, _ := strings.CutPrefix(path, "testdata/")
+		result, err := h.uploads.UploadSample(ctx, owner, sample, req.SourceEventID)
+		return h.admission(req, result, err)
+	}
+	a := req.Attachment
+	stream := &attachmentReader{open: func() (io.ReadCloser, error) { return a.Open(ctx) }}
+	defer stream.close()
+	result, err := h.uploads.UploadMeeting(ctx, owner, usecase.UploadInput{
+		SourceName: a.Name, Format: a.Format, MIME: a.MIME, DeclaredSize: a.Size,
+		SourceEventID: req.SourceEventID, Content: stream,
+	})
+	return h.admission(req, result, err)
+}
+
+type attachmentReader struct {
+	open   func() (io.ReadCloser, error)
+	stream io.ReadCloser
+}
+
+// Read лениво открывает вложение при первом чтении.
+func (r *attachmentReader) Read(p []byte) (int, error) {
+	if r.stream == nil {
+		stream, err := r.open()
+		if err != nil {
+			return 0, fmt.Errorf("open attachment: %w", err)
+		}
+		r.stream = stream
+	}
+	return r.stream.Read(p) //nolint:wrapcheck // io.Reader сохраняет исходный io.EOF.
+}
+
+func (r *attachmentReader) close() {
+	if r.stream != nil {
+		_ = r.stream.Close()
+	}
+}
