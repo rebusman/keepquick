@@ -22,7 +22,7 @@ services:
       - path: .env
         required: false
     environment:
-      DATABASE_URL: postgres://keepquick:${POSTGRES_PASSWORD:-keepquick}@postgres:5432/keepquick?sslmode=disable
+      DATABASE_URL: postgres://keepquick:${POSTGRES_PASSWORD_URLENCODED:-keepquick}@postgres:5432/keepquick?sslmode=disable
       MIGRATE_ON_START: "true"
       TELEGRAM_ENABLED: "true"
       SPEECH_PROVIDER: ${SPEECH_PROVIDER:-mock}
@@ -32,7 +32,7 @@ services:
       FILESTORE_LOCAL_DIR: /app/data/files
       OPS_ADDR: 0.0.0.0:8081
     ports:
-     - "127.0.0.1:8081:8081"
+      - "127.0.0.1:8081:8081"
     volumes:
       - files:/app/data/files
     depends_on:

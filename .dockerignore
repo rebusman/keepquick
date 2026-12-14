@@ -1,0 +1,37 @@
+# Git and local tooling
+.git
+.idea
+.vscode
+.aws
+.github
+.golangci.yml
+**/.DS_Store
+**/Thumbs.db
+
+# Docs, specs and dev tooling are not needed to build the binary
+docs
+scripts
+tools
+deploy
+Makefile
+**/*_test.go
+
+# Local environment files
+**/.env
+**/.env.*
+
+# Temporary files and Go build outputs
+tmp
+**/.local
+**/*.tmp
+bin
+dist
+keepquick
+**/*.exe
+**/*.test
+**/*.prof
+coverage
+coverage.out
+coverage.html
+go.work
+go.work.sum
