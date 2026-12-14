@@ -100,6 +100,7 @@
 | `DB_QUERY_TIMEOUT` | `5s` | Таймаут запроса к БД и ожидания миграций |
 | `MIGRATE_ON_START` | `false` | Применять недостающие миграции при старте |
 | `POSTGRES_PASSWORD` | `keepquick` | Пароль PostgreSQL для демо-compose |
+| `POSTGRES_PASSWORD_URLENCODED` | `keepquick` | Тот же пароль в percent-encoding для URI `DATABASE_URL` в compose |
 
 ### Провайдеры
 
