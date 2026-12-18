@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"keepquick/internal/domain"
+	"keepquick/internal/usecase"
 )
 
 // MeetingRepository создаёт встречи владельца и проверяет их существование.
@@ -37,37 +38,70 @@ func (r *MeetingRepository) Create(ctx context.Context, owner int64, meeting dom
 		 ON CONFLICT (user_id, source_event_id) DO NOTHING
 		 RETURNING id, created_at`,
 		owner, meeting.FileKey, meeting.SourceName, meeting.MIME, meeting.SizeBytes, eventID).Scan(&id, &createdAt)
-	if err == nil {
-		meeting.ID = id
-		meeting.UserID = owner
-		meeting.CreatedAt = createdAt
-		return meeting, nil
+	if errors.Is(err, pgx.ErrNoRows) {
+		if eventID == nil {
+			return domain.Meeting{}, errors.New("postgres: unexpected conflict for independent upload")
+		}
+		return domain.Meeting{}, r.duplicate(ctx, owner, meeting.SourceEventID)
 	}
-	if !errors.Is(err, pgx.ErrNoRows) {
+	if err != nil {
 		return domain.Meeting{}, fmt.Errorf("postgres: create meeting: %w", err)
 	}
-	if eventID == nil {
-		return domain.Meeting{}, errors.New("postgres: unexpected conflict for independent upload")
+	if eventID != nil {
+		tag, regErr := q.Exec(ctx,
+			`INSERT INTO processed_events (owner_id, event_id, meeting_id) VALUES ($1, $2, $3)
+			 ON CONFLICT (owner_id, event_id) DO NOTHING`,
+			owner, meeting.SourceEventID, id)
+		if regErr != nil {
+			return domain.Meeting{}, fmt.Errorf("postgres: register processed event: %w", regErr)
+		}
+		if tag.RowsAffected() == 0 {
+			return domain.Meeting{}, r.duplicate(ctx, owner, meeting.SourceEventID)
+		}
 	}
-	existingID, err := r.FindIDByEvent(ctx, owner, meeting.SourceEventID)
-	if err != nil {
-		return domain.Meeting{}, fmt.Errorf("postgres: get duplicate meeting: %w", err)
-	}
-	return domain.Meeting{}, &domain.DuplicateEventError{MeetingID: existingID}
+	meeting.ID = id
+	meeting.UserID = owner
+	meeting.CreatedAt = createdAt
+	return meeting, nil
 }
 
 // FindIDByEvent ищет ранее принятую доставку у указанного владельца.
-func (r *MeetingRepository) FindIDByEvent(ctx context.Context, owner int64, eventID string) (int64, error) {
+func (r *MeetingRepository) duplicate(ctx context.Context, owner int64, eventID string) error {
 	var id int64
 	err := querierFrom(ctx, r.pool).QueryRow(ctx,
-		`SELECT id FROM meetings WHERE user_id = $1 AND source_event_id = $2`, owner, eventID).Scan(&id)
+		`SELECT COALESCE(
+		     (SELECT meeting_id FROM processed_events WHERE owner_id = $1 AND event_id = $2),
+		     (SELECT id FROM meetings WHERE user_id = $1 AND source_event_id = $2))`,
+		owner, eventID).Scan(&id)
+	if err != nil {
+		return fmt.Errorf("postgres: get duplicate meeting: %w", err)
+	}
+	return &domain.DuplicateEventError{MeetingID: id}
+}
+
+func (r *MeetingRepository) FindEvent(
+	ctx context.Context,
+	owner int64,
+	eventID string,
+) (usecase.ProcessedEvent, error) {
+	var event usecase.ProcessedEvent
+	var status *string
+	err := querierFrom(ctx, r.pool).QueryRow(ctx,
+		`SELECT e.meeting_id, m.id IS NULL, j.status::text
+		 FROM processed_events e
+		 LEFT JOIN meetings m ON m.id = e.meeting_id AND m.user_id = e.owner_id
+		 LEFT JOIN jobs j ON j.meeting_id = m.id
+		 WHERE e.owner_id = $1 AND e.event_id = $2 AND e.meeting_id IS NOT NULL`, owner, eventID).Scan(&event.MeetingID, &event.Deleted, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, domain.ErrNotFound
+		return usecase.ProcessedEvent{}, domain.ErrNotFound
 	}
 	if err != nil {
-		return 0, fmt.Errorf("postgres: find meeting by event: %w", err)
+		return usecase.ProcessedEvent{}, fmt.Errorf("postgres: find processed event: %w", err)
 	}
-	return id, nil
+	if status != nil {
+		event.Status = domain.JobStatus(*status)
+	}
+	return event, nil
 }
 
 // Delete удаляет встречу владельца и ставит задание очистки файла одной SQL-командой.

@@ -53,8 +53,8 @@ func TestUpWaitsForMigrationLockWithinBudget(t *testing.T) {
 	require.NoError(t, unlockMigration(t.Context(), holder))
 	got := <-done
 	require.NoError(t, got.err)
-	require.Equal(t, int64(3), got.version)
-	requireVersionRows(t, db, 4)
+	require.Equal(t, int64(5), got.version)
+	requireVersionRows(t, db, 6)
 }
 
 func TestMigrationLockDeadline(t *testing.T) {
@@ -76,7 +76,7 @@ func TestMigrationLockDeadline(t *testing.T) {
 	defer retryCancel()
 	version, err := migrate.Up(retryCtx, connStr)
 	require.NoError(t, err)
-	require.Equal(t, int64(3), version)
+	require.Equal(t, int64(5), version)
 }
 
 func holdMigrationLock(t *testing.T, db *sql.DB) *sql.Conn {

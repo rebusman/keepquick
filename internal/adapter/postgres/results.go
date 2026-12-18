@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -90,7 +92,7 @@ func (r *ResultRepository) LoadForStep(ctx context.Context, id int64) (usecase.S
 	if err != nil {
 		return usecase.StepInput{}, fmt.Errorf("postgres: load step input: %w", err)
 	}
-	in.Audio.Format = formatForMIME(mime)
+	in.Audio.Format = formatForMIME(mime, in.Audio.SourceName)
 	in.SummarySaved = summarySaved
 	if text != nil {
 		in.Transcript = &domain.Transcript{
@@ -132,17 +134,33 @@ func deref(s *string) string {
 	return *s
 }
 
-func formatForMIME(mime string) string {
+func formatForMIME(mime, sourceName string) string {
 	switch mime {
-	case "audio/ogg":
+	case "audio/ogg", "audio/opus", "application/ogg":
 		return "ogg"
-	case "audio/mpeg":
+	case "audio/mpeg", "audio/mp3":
 		return "mp3"
-	case "audio/mp4":
+	case "audio/mp4", "audio/m4a", "audio/x-m4a":
 		return "m4a"
-	case "audio/wav":
+	case "audio/wav", "audio/x-wav", "audio/wave":
 		return "wav"
 	case "text/plain":
+		return "txt"
+	}
+	return formatForExtension(sourceName)
+}
+
+func formatForExtension(sourceName string) string {
+	switch strings.ToLower(filepath.Ext(sourceName)) {
+	case ".ogg", ".opus":
+		return "ogg"
+	case ".mp3":
+		return "mp3"
+	case ".m4a":
+		return "m4a"
+	case ".wav":
+		return "wav"
+	case ".txt":
 		return "txt"
 	default:
 		return ""

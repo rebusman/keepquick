@@ -238,7 +238,7 @@ func TestLoadSearchChatSettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("defaults: %v", err)
 	}
-	if c.LLMChatTimeout != time.Minute || c.LLMContextChars != 12000 || c.SearchLimit != 10 {
+	if c.LLMChatTimeout != 30*time.Second || c.LLMContextChars != 12000 || c.SearchLimit != 10 {
 		t.Fatalf("search/chat defaults not applied: %+v", c)
 	}
 	c, err = load(t, map[string]string{
@@ -303,6 +303,12 @@ func TestLoadFileCleanupSettings(t *testing.T) {
 		{"timeout doubling overflow", map[string]string{
 			"FILE_CLEANUP_TIMEOUT": "1281024h", "FILE_CLEANUP_LEASE": "2562047h",
 		}, "FILE_CLEANUP_LEASE"},
+		{"zero event ttl", map[string]string{"PROCESSED_EVENT_TTL": "0s"}, "PROCESSED_EVENT_TTL"},
+		{"negative purge interval", map[string]string{"PROCESSED_EVENT_PURGE_INTERVAL": "-1s"}, "PROCESSED_EVENT_PURGE_INTERVAL"},
+		{"zero sweep interval", map[string]string{"ORPHAN_FILE_SWEEP_INTERVAL": "0s"}, "ORPHAN_FILE_SWEEP_INTERVAL"},
+		{"bad sweep interval", map[string]string{"ORPHAN_FILE_SWEEP_INTERVAL": "soon"}, "ORPHAN_FILE_SWEEP_INTERVAL"},
+		{"empty sweep interval", map[string]string{"ORPHAN_FILE_SWEEP_INTERVAL": ""}, "ORPHAN_FILE_SWEEP_INTERVAL"},
+		{"negative orphan min age", map[string]string{"ORPHAN_FILE_MIN_AGE": "-1h"}, "ORPHAN_FILE_MIN_AGE"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, loadErr := load(t, tc.env)
@@ -340,5 +346,44 @@ func TestLoadWorkerRestrictions(t *testing.T) {
 				t.Fatalf("err = %v, want mentioning %s", err, tc.wantParam)
 			}
 		})
+	}
+}
+
+func TestResponseLimitValidation(t *testing.T) {
+	c, loadErr := load(t, map[string]string{"MAX_RESPONSE_BYTES": "1234"})
+	if loadErr != nil || c.MaxResponseBytes != 1234 {
+		t.Fatalf("limit=%d err=%v", c.MaxResponseBytes, loadErr)
+	}
+	for _, v := range []string{"0", "-1", "invalid", "9223372036854775807"} {
+		if _, err := load(
+			t,
+			map[string]string{"MAX_RESPONSE_BYTES": v},
+		); err == nil ||
+			!strings.Contains(err.Error(), "MAX_RESPONSE_BYTES") {
+			t.Errorf("limit %s: %v", v, err)
+		}
+	}
+}
+
+func TestOrphanSweepSettings(t *testing.T) {
+	c, err := load(t, map[string]string{})
+	if err != nil || c.OrphanFileSweepInterval != time.Hour || c.OrphanFileMinAge != 24*time.Hour {
+		t.Fatalf("defaults: %+v, %v", c, err)
+	}
+	c, err = load(t, map[string]string{"ORPHAN_FILE_SWEEP_INTERVAL": "10m", "ORPHAN_FILE_MIN_AGE": "2h"})
+	if err != nil || c.OrphanFileSweepInterval != 10*time.Minute || c.OrphanFileMinAge != 2*time.Hour {
+		t.Fatalf("overrides: %+v, %v", c, err)
+	}
+	bots := config.Bots{DownloadTimeout: time.Minute, CommandTimeout: 10 * time.Second}
+	if err = c.ValidateOrphanSweep(bots); err != nil {
+		t.Fatalf("min age above upload budget: %v", err)
+	}
+	c.OrphanFileMinAge = 70 * time.Second
+	if err = c.ValidateOrphanSweep(bots); err != nil {
+		t.Fatalf("min age equal to upload budget: %v", err)
+	}
+	c.OrphanFileMinAge = time.Minute
+	if err = c.ValidateOrphanSweep(bots); err == nil || !strings.Contains(err.Error(), "ORPHAN_FILE_MIN_AGE") {
+		t.Fatalf("min age below upload budget: %v", err)
 	}
 }

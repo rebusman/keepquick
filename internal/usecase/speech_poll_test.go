@@ -320,6 +320,9 @@ func TestProviderErrorQueueTransition(t *testing.T) {
 		{RateLimitError{Delay: 40 * time.Second}, 0, domain.StatusCreated, 40 * time.Second},
 		{ErrInvalidResponse, 1, domain.StatusCreated, 20 * time.Second},
 		{ErrUnavailable, 4, domain.StatusFailed, 0},
+		{ClassifyHTTPError(404, ""), 0, domain.StatusFailed, 0},
+		{ClassifyHTTPError(401, ""), 0, domain.StatusFailed, 0},
+		{ClassifyHTTPError(403, ""), 0, domain.StatusFailed, 0},
 		{ErrUnsupportedInput, 0, domain.StatusFailed, 0},
 	}
 	for _, tt := range tests {

@@ -1,6 +1,7 @@
 //go:build integration
 
 // Package e2e проверяет сквозной путь приёма и обработки с тестовыми провайдерами без внешних API.
+
 package e2e_test
 
 import (

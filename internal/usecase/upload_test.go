@@ -58,24 +58,37 @@ type fakeMeetingRepo struct {
 	nextID      int64
 	createErr   error
 	dupID       int64
+	lookupErr   error
+	conflicted  bool
 	exists      bool
 	existsErr   error
 	deleteOwner int64
 	deleteID    int64
 	deleteErr   error
+	event       *ProcessedEvent
 }
 
-func (f *fakeMeetingRepo) FindIDByEvent(_ context.Context, owner int64, eventID string) (int64, error) {
+func (f *fakeMeetingRepo) FindEvent(_ context.Context, owner int64, eventID string) (ProcessedEvent, error) {
+	if f.conflicted {
+		if f.lookupErr != nil {
+			return ProcessedEvent{}, f.lookupErr
+		}
+		return ProcessedEvent{MeetingID: f.dupID, Status: domain.StatusCompleted}, nil
+	}
+	if f.event != nil {
+		return *f.event, nil
+	}
 	for _, m := range f.created {
 		if m.UserID == owner && m.SourceEventID == eventID {
-			return m.ID, nil
+			return ProcessedEvent{MeetingID: m.ID, Status: domain.StatusCreated}, nil
 		}
 	}
-	return 0, domain.ErrNotFound
+	return ProcessedEvent{}, domain.ErrNotFound
 }
 
 func (f *fakeMeetingRepo) Create(_ context.Context, owner int64, m domain.Meeting) (domain.Meeting, error) {
 	if f.dupID > 0 {
+		f.conflicted = true
 		return domain.Meeting{}, &domain.DuplicateEventError{MeetingID: f.dupID}
 	}
 	if f.createErr != nil {
@@ -192,7 +205,7 @@ func TestUploadMeetingSuccess(t *testing.T) {
 	f := newUploadFixture(1024)
 	ctx := context.Background()
 	res, err := f.uc.UploadMeeting(ctx, 7, UploadInput{
-		SourceName: "meeting.ogg", Format: "ogg", MIME: "audio/ogg", Content: strings.NewReader("audio data"),
+		SourceName: "meeting.ogg", Format: "ogg", MIME: "audio/ogg", Content: strings.NewReader("OggS audio data"),
 	})
 	if err != nil {
 		t.Fatalf("upload: %v", err)
@@ -210,7 +223,7 @@ func TestUploadMeetingSuccess(t *testing.T) {
 		t.Fatalf("expected one saved file, have %d", len(f.files.saved))
 	}
 	m := f.meetings.created[0]
-	if m.SizeBytes != int64(len("audio data")) {
+	if m.SizeBytes != int64(len("OggS audio data")) {
 		t.Fatalf("SizeBytes = %d, want actual byte count", m.SizeBytes)
 	}
 	if m.FileKey == "meeting.ogg" || m.SourceName != "meeting.ogg" {
@@ -230,12 +243,12 @@ func TestUploadMeetingValidation(t *testing.T) {
 	}{
 		{
 			"unsupported format",
-			UploadInput{Format: "avi", Content: strings.NewReader("x")},
+			UploadInput{Format: "avi", Content: strings.NewReader("OggS data")},
 			domain.ErrUnsupportedFormat,
 		},
 		{
 			"declared over limit",
-			UploadInput{Format: "ogg", DeclaredSize: 11, Content: strings.NewReader("x")},
+			UploadInput{Format: "ogg", DeclaredSize: 11, Content: strings.NewReader("OggS data")},
 			domain.ErrFileTooLarge,
 		},
 	}
@@ -260,13 +273,13 @@ func TestUploadMeetingActualSize(t *testing.T) {
 	if _, err := atLimit.uc.UploadMeeting(
 		ctx,
 		7,
-		UploadInput{Format: "ogg", Content: strings.NewReader("0123456789")},
+		UploadInput{Format: "ogg", Content: strings.NewReader("OggS12345")},
 	); err != nil {
 		t.Fatalf("size at limit must be accepted: %v", err)
 	}
 
 	over := newUploadFixture(10)
-	_, err := over.uc.UploadMeeting(ctx, 7, UploadInput{Format: "ogg", Content: strings.NewReader("01234567890")})
+	_, err := over.uc.UploadMeeting(ctx, 7, UploadInput{Format: "ogg", Content: strings.NewReader("OggS1234567")})
 	if !errors.Is(err, domain.ErrFileTooLarge) {
 		t.Fatalf("err = %v, want ErrFileTooLarge", err)
 	}
@@ -278,7 +291,11 @@ func TestUploadMeetingActualSize(t *testing.T) {
 func TestUploadMeetingSaveError(t *testing.T) {
 	f := newUploadFixture(1024)
 	f.files.saveErr = errors.New("disk full")
-	_, err := f.uc.UploadMeeting(context.Background(), 7, UploadInput{Format: "ogg", Content: strings.NewReader("x")})
+	_, err := f.uc.UploadMeeting(
+		context.Background(),
+		7,
+		UploadInput{Format: "ogg", Content: strings.NewReader("OggS data")},
+	)
 	if err == nil {
 		t.Fatal("expected save error")
 	}
@@ -290,7 +307,11 @@ func TestUploadMeetingSaveError(t *testing.T) {
 func TestUploadMeetingRollback(t *testing.T) {
 	f := newUploadFixture(1024)
 	f.jobs.createErr = errors.New("job insert failed")
-	_, err := f.uc.UploadMeeting(context.Background(), 7, UploadInput{Format: "ogg", Content: strings.NewReader("x")})
+	_, err := f.uc.UploadMeeting(
+		context.Background(),
+		7,
+		UploadInput{Format: "ogg", Content: strings.NewReader("OggS data")},
+	)
 	if err == nil {
 		t.Fatal("expected job creation error")
 	}
@@ -306,7 +327,7 @@ func TestCancelledUploadCleanup(t *testing.T) {
 		f.jobs.createErr = context.Canceled
 		ctx, cancel := context.WithCancel(t.Context())
 		f.files.afterSave = cancel
-		_, err := f.uc.UploadMeeting(ctx, 7, UploadInput{Format: "ogg", Content: strings.NewReader("x")})
+		_, err := f.uc.UploadMeeting(ctx, 7, UploadInput{Format: "ogg", Content: strings.NewReader("OggS data")})
 		cancel()
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("lost cancellation: %v", err)
@@ -320,11 +341,39 @@ func TestCancelledUploadCleanup(t *testing.T) {
 	}
 }
 
+func TestRedeliveryReturnsCurrentStatus(t *testing.T) {
+	f := newUploadFixture(1024)
+	f.meetings.event = &ProcessedEvent{MeetingID: 42, Status: domain.StatusCompleted}
+	res, err := f.uc.UploadMeeting(t.Context(), 7, UploadInput{
+		Format: "ogg", SourceEventID: "evt-1", Content: strings.NewReader("OggS data"),
+	})
+	if err != nil || res.ID != 42 || res.Status != domain.StatusCompleted {
+		t.Fatalf("want current status of 42, got res=%+v err=%v", res, err)
+	}
+	if len(f.jobs.created) != 0 || len(f.files.saved) != 0 {
+		t.Fatal("redelivery must not create a job or keep a file")
+	}
+}
+
+func TestRedeliveryAfterDelete(t *testing.T) {
+	f := newUploadFixture(1024)
+	f.meetings.event = &ProcessedEvent{MeetingID: 42, Deleted: true}
+	res, err := f.uc.UploadMeeting(t.Context(), 7, UploadInput{
+		Format: "ogg", SourceEventID: "evt-1", Content: strings.NewReader("OggS data"),
+	})
+	if !errors.Is(err, domain.ErrEventDeleted) || res.ID != 42 {
+		t.Fatalf("want ErrEventDeleted with ID 42, got res=%+v err=%v", res, err)
+	}
+	if len(f.jobs.created) != 0 || len(f.files.saved) != 0 {
+		t.Fatal("deleted-event redelivery must not create a job or keep a file")
+	}
+}
+
 func TestUploadMeetingDuplicate(t *testing.T) {
 	f := newUploadFixture(1024)
 	f.meetings.dupID = 42
 	res, err := f.uc.UploadMeeting(context.Background(), 7, UploadInput{
-		Format: "ogg", SourceEventID: "evt-1", Content: strings.NewReader("x"),
+		Format: "ogg", SourceEventID: "evt-1", Content: strings.NewReader("OggS data"),
 	})
 	if err != nil {
 		t.Fatalf("duplicate must return original ID, got error: %v", err)
@@ -345,9 +394,9 @@ func TestDuplicateCleanupFailureKeepsReceipt(t *testing.T) {
 	f.meetings.dupID = 42
 	f.files.deleteErr = errors.New("delete denied")
 	res, err := f.uc.UploadMeeting(t.Context(), 7, UploadInput{
-		Format: "ogg", SourceEventID: "concurrent", Content: strings.NewReader("x"),
+		Format: "ogg", SourceEventID: "concurrent", Content: strings.NewReader("OggS data"),
 	})
-	if !errors.Is(err, f.files.deleteErr) || res.ID != 42 || res.Status != domain.StatusCreated {
+	if !errors.Is(err, f.files.deleteErr) || res.ID != 42 || res.Status != domain.StatusCompleted {
 		t.Fatalf("missing receipt or cleanup error: result=%+v err=%v", res, err)
 	}
 	if len(f.jobs.created) != 0 || f.signal.wakes != 0 {
@@ -361,7 +410,7 @@ func TestUploadMeetingCommitUncertain(t *testing.T) {
 	committed := newUploadFixture(1024)
 	committed.tx.commitErr = ErrCommitUncertain
 	committed.meetings.exists = true
-	res, err := committed.uc.UploadMeeting(ctx, 7, UploadInput{Format: "ogg", Content: strings.NewReader("x")})
+	res, err := committed.uc.UploadMeeting(ctx, 7, UploadInput{Format: "ogg", Content: strings.NewReader("OggS data")})
 	if err != nil || res.ID == 0 {
 		t.Fatalf("committed-but-uncertain must confirm: res=%+v err=%v", res, err)
 	}
@@ -375,7 +424,7 @@ func TestUploadMeetingCommitUncertain(t *testing.T) {
 	if _, err = notVisible.uc.UploadMeeting(
 		ctx,
 		7,
-		UploadInput{Format: "ogg", Content: strings.NewReader("x")},
+		UploadInput{Format: "ogg", Content: strings.NewReader("OggS data")},
 	); err == nil {
 		t.Fatal("rolled-back uncertain commit must return error")
 	}
@@ -389,7 +438,7 @@ func TestUploadMeetingCommitUncertain(t *testing.T) {
 	if _, err = unreadable.uc.UploadMeeting(
 		ctx,
 		7,
-		UploadInput{Format: "ogg", Content: strings.NewReader("x")},
+		UploadInput{Format: "ogg", Content: strings.NewReader("OggS data")},
 	); err == nil {
 		t.Fatal("unreadable DB must return error without false confirmation")
 	}
@@ -403,7 +452,7 @@ func TestUploadMeetingVoiceWithoutName(t *testing.T) {
 	res, err := f.uc.UploadMeeting(
 		context.Background(),
 		7,
-		UploadInput{Format: "ogg", MIME: "audio/ogg", Content: strings.NewReader("voice")},
+		UploadInput{Format: "ogg", MIME: "audio/ogg", Content: strings.NewReader("OggS voice")},
 	)
 	if err != nil || res.ID == 0 {
 		t.Fatalf("voice without name must be accepted: res=%+v err=%v", res, err)
@@ -413,11 +462,65 @@ func TestUploadMeetingVoiceWithoutName(t *testing.T) {
 	}
 }
 
+func TestUploadNormalizesMIME(t *testing.T) {
+	cases := []struct {
+		name       string
+		declared   string
+		wantStored string
+	}{
+		{"generic platform mime", "application/octet-stream", "audio/mpeg"},
+		{"empty platform mime", "", "audio/mpeg"},
+		{"canonical mime", "audio/mpeg", "audio/mpeg"},
+		{"alternative mp3 mime", "audio/mp3", "audio/mpeg"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newUploadFixture(1024)
+			res, err := f.uc.UploadMeeting(t.Context(), 7, UploadInput{
+				SourceName: "meeting.mp3", Format: "mp3", MIME: tc.declared,
+				Content: strings.NewReader("ID3 tag data"),
+			})
+			if err != nil || res.ID == 0 {
+				t.Fatalf("upload: res=%+v err=%v", res, err)
+			}
+			if got := f.meetings.created[0].MIME; got != tc.wantStored {
+				t.Fatalf("stored MIME = %q, want %q", got, tc.wantStored)
+			}
+		})
+	}
+}
+
+func TestUploadRejectsEmptyFile(t *testing.T) {
+	f := newUploadFixture(1024)
+	_, err := f.uc.UploadMeeting(t.Context(), 7, UploadInput{
+		SourceName: "meeting.ogg", Format: "ogg", Content: strings.NewReader(""),
+	})
+	if !errors.Is(err, domain.ErrEmptyRecording) {
+		t.Fatalf("err = %v, want ErrEmptyRecording", err)
+	}
+	if len(f.files.saved) != 0 || len(f.meetings.created) != 0 || len(f.jobs.created) != 0 {
+		t.Fatal("empty file must not be saved or create a meeting")
+	}
+}
+
+func TestUploadRejectsContentMismatch(t *testing.T) {
+	f := newUploadFixture(1024)
+	_, err := f.uc.UploadMeeting(t.Context(), 7, UploadInput{
+		SourceName: "meeting.mp3", Format: "mp3", Content: strings.NewReader("произвольный текст"),
+	})
+	if !errors.Is(err, domain.ErrContentMismatch) {
+		t.Fatalf("err = %v, want ErrContentMismatch", err)
+	}
+	if len(f.files.saved) != 0 || len(f.meetings.created) != 0 || len(f.jobs.created) != 0 {
+		t.Fatal("mismatched content must not be saved or create a meeting")
+	}
+}
+
 func TestUploadSample(t *testing.T) {
 	ctx := context.Background()
 
 	ok := newUploadFixture(1024)
-	ok.samples.data = "sample audio"
+	ok.samples.data = "OggS sample audio"
 	res, err := ok.uc.UploadSample(ctx, 7, "standup.ogg", "")
 	if err != nil || res.ID == 0 {
 		t.Fatalf("sample upload: res=%+v err=%v", res, err)
@@ -437,3 +540,17 @@ func TestUploadSample(t *testing.T) {
 }
 
 func (f *fakeJobRepo) Stats(context.Context) (QueueStats, error) { return QueueStats{}, nil }
+
+func TestDuplicateLookupFailure(t *testing.T) {
+	f := newUploadFixture(1024)
+	f.meetings.dupID = 42
+	f.meetings.lookupErr = errors.New("status unavailable")
+	res, err := f.uc.UploadMeeting(
+		t.Context(),
+		7,
+		UploadInput{Format: "ogg", SourceEventID: "evt", Content: strings.NewReader("OggS")},
+	)
+	if !errors.Is(err, f.meetings.lookupErr) || res.ID != 0 {
+		t.Fatalf("receipt=%+v err=%v", res, err)
+	}
+}

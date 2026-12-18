@@ -15,6 +15,7 @@ var ErrInvalidResponse = errors.New("invalid provider response")
 var (
 	ErrProviderTimeout       = errors.New("provider timeout")
 	ErrUnsupportedInput      = errors.New("unsupported provider input")
+	ErrProviderConfig        = errors.New("provider rejected request: check endpoint and configuration")
 	ErrRateLimited           = errors.New("provider rate limited")
 	ErrProviderAuth          = errors.New("provider authentication failed")
 	ErrSpeechOperationFailed = errors.New("speech operation failed")

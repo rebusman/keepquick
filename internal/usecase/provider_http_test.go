@@ -15,14 +15,17 @@ func TestClassifyProviderHTTPError(t *testing.T) {
 		status int
 		want   error
 	}{
-		{400, ErrUnsupportedInput},
+		{400, ErrProviderConfig},
 		{401, ErrProviderAuth},
 		{403, ErrProviderAuth},
 		{408, ErrProviderTimeout},
-		{413, ErrUnsupportedInput},
-		{415, ErrUnsupportedInput},
-		{422, ErrUnsupportedInput},
+		{413, ErrProviderConfig},
+		{415, ErrProviderConfig},
+		{422, ErrProviderConfig},
 		{429, ErrRateLimited},
+		{404, ErrProviderConfig},
+		{410, ErrProviderConfig},
+		{425, ErrUnavailable},
 		{503, ErrUnavailable},
 	}
 	for _, tt := range tests {

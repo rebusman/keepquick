@@ -39,10 +39,7 @@ type CleanupWorker struct {
 
 // NewCleanupWorker собирает цикл очистки.
 func NewCleanupWorker(p CleanupProcessor, opts CleanupOptions) *CleanupWorker {
-	newTicker := opts.NewTicker
-	if newTicker == nil {
-		newTicker = defaultTicker
-	}
+	newTicker := tickerFactory(opts.NewTicker)
 	return &CleanupWorker{processor: p, poll: opts.PollInterval, newTicker: newTicker, logger: opts.Logger}
 }
 

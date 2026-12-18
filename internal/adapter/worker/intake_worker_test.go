@@ -21,8 +21,8 @@ func (intakeFiles) Delete(_ context.Context, _ string) error            { return
 
 type intakeMeetings struct{}
 
-func (intakeMeetings) FindIDByEvent(_ context.Context, _ int64, _ string) (int64, error) {
-	return 0, domain.ErrNotFound
+func (intakeMeetings) FindEvent(_ context.Context, _ int64, _ string) (usecase.ProcessedEvent, error) {
+	return usecase.ProcessedEvent{}, domain.ErrNotFound
 }
 
 func (intakeMeetings) Create(_ context.Context, owner int64, m domain.Meeting) (domain.Meeting, error) {
@@ -81,7 +81,7 @@ func TestIntakeDoesNotBlockOnProcessing(t *testing.T) {
 	)
 
 	res, err := upload.UploadMeeting(context.Background(), 1, usecase.UploadInput{
-		Format: "ogg", MIME: "audio/ogg", Content: strings.NewReader("voice"),
+		Format: "ogg", MIME: "audio/ogg", Content: strings.NewReader("OggS voice"),
 	})
 	if err != nil || res.ID == 0 {
 		t.Fatalf("upload must return promptly: res=%+v err=%v", res, err)

@@ -1,6 +1,7 @@
 package usecase
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -62,26 +63,33 @@ func (uc *UploadUseCase) priorDelivery(ctx context.Context, owner int64, eventID
 	if eventID == "" {
 		return UploadResult{}, nil
 	}
-	id, err := uc.meetings.FindIDByEvent(ctx, owner, eventID)
+	event, err := uc.meetings.FindEvent(ctx, owner, eventID)
 	if errors.Is(err, domain.ErrNotFound) {
 		return UploadResult{}, nil
 	}
 	if err != nil {
 		return UploadResult{}, fmt.Errorf("check prior delivery: %w", err)
 	}
-	return UploadResult{ID: id, Status: domain.StatusCreated}, nil
+	if event.Deleted {
+		return UploadResult{ID: event.MeetingID}, domain.ErrEventDeleted
+	}
+	return UploadResult{ID: event.MeetingID, Status: event.Status}, nil
 }
 
 func (uc *UploadUseCase) upload(ctx context.Context, owner int64, in UploadInput) (UploadResult, error) {
 	ctx = WithLogAttrs(ctx, slog.String("component", "upload"), slog.Int64("user_id", owner))
-	if err := uc.policy.Validate(in.Format, in.DeclaredSize); err != nil {
-		return UploadResult{}, fmt.Errorf("validate upload: %w", err)
+	stream, err := uc.validatedRecording(in)
+	if err != nil {
+		if uc.logger != nil {
+			uc.logger.DebugContext(ctx, "recording rejected", "declared_size", in.DeclaredSize)
+		}
+		return UploadResult{}, err
 	}
 	key, err := newFileKey()
 	if err != nil {
 		return UploadResult{}, fmt.Errorf("generate file key: %w", err)
 	}
-	counter := &countingReader{r: io.LimitReader(in.Content, uc.policy.MaxSizeBytes()+1)}
+	counter := &countingReader{r: stream}
 	if err = uc.files.Save(ctx, key, counter); err != nil {
 		return UploadResult{}, errors.Join(fmt.Errorf("save recording: %w", err), uc.removeRecording(ctx, key))
 	}
@@ -96,10 +104,15 @@ func (uc *UploadUseCase) upload(ctx context.Context, owner int64, in UploadInput
 		UserID:        owner,
 		FileKey:       key,
 		SourceName:    in.SourceName,
-		MIME:          in.MIME,
+		MIME:          mimeForFormat(in.Format),
 		SizeBytes:     counter.n,
 		SourceEventID: in.SourceEventID,
 	}
+	return uc.createMeeting(ctx, meeting)
+}
+
+func (uc *UploadUseCase) createMeeting(ctx context.Context, meeting domain.Meeting) (UploadResult, error) {
+	owner := meeting.UserID
 	var created domain.Meeting
 	var createdJob domain.Job
 	txErr := uc.tx.WithinTx(ctx, func(ctx context.Context) error {
@@ -119,7 +132,7 @@ func (uc *UploadUseCase) upload(ctx context.Context, owner int64, in UploadInput
 		if uc.logger != nil {
 			uc.logger.ErrorContext(ctx, "upload transaction failed", "error_code", "database_failed")
 		}
-		return uc.resolveTxFailure(ctx, owner, key, created, txErr)
+		return uc.resolveTxFailure(ctx, owner, meeting.FileKey, meeting.SourceEventID, created, txErr)
 	}
 	if uc.logger != nil {
 		uc.logger.InfoContext(
@@ -162,11 +175,17 @@ func (uc *UploadUseCase) resolveTxFailure(
 	ctx context.Context,
 	owner int64,
 	key string,
+	eventID string,
 	created domain.Meeting,
 	txErr error,
 ) (UploadResult, error) {
-	if dup, ok := errors.AsType[*domain.DuplicateEventError](txErr); ok {
-		return UploadResult{ID: dup.MeetingID, Status: domain.StatusCreated}, uc.removeRecording(ctx, key)
+	if _, ok := errors.AsType[*domain.DuplicateEventError](txErr); ok {
+		cleanupErr := uc.removeRecording(ctx, key)
+		prior, err := uc.priorDelivery(ctx, owner, eventID)
+		if err == nil && prior.ID == 0 {
+			err = fmt.Errorf("duplicate delivery missing: %w", domain.ErrNotFound)
+		}
+		return prior, errors.Join(err, cleanupErr)
 	}
 	if errors.Is(txErr, ErrCommitUncertain) {
 		exists, err := uc.meetings.Exists(ctx, owner, created.ID)
@@ -227,4 +246,19 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n += int64(n)
 	return n, err //nolint:wrapcheck // io.Reader обязан возвращать исходную ошибку (io.EOF) без оборачивания.
+}
+
+func (uc *UploadUseCase) validatedRecording(in UploadInput) (io.Reader, error) {
+	if err := uc.policy.Validate(in.Format, in.DeclaredSize); err != nil {
+		return nil, fmt.Errorf("validate upload: %w", err)
+	}
+	head, err := io.ReadAll(io.LimitReader(in.Content, domain.ContentHeadBytes))
+	if err != nil {
+		return nil, fmt.Errorf("read recording head: %w", err)
+	}
+	if err = domain.ValidateContent(in.Format, head); err != nil {
+		return nil, fmt.Errorf("validate recording content: %w", err)
+	}
+
+	return io.LimitReader(io.MultiReader(bytes.NewReader(head), in.Content), uc.policy.MaxSizeBytes()+1), nil
 }

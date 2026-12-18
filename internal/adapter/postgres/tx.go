@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -11,6 +12,8 @@ import (
 
 	"keepquick/internal/usecase"
 )
+
+const rollbackTimeout = 5 * time.Second
 
 type txKey struct{}
 
@@ -44,7 +47,7 @@ func (m *TxManager) WithinTx(ctx context.Context, fn func(context.Context) error
 	if err != nil {
 		return fmt.Errorf("postgres: begin: %w", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer m.rollback(ctx, tx)
 	ctx = context.WithValue(ctx, txKey{}, tx)
 	if err = fn(ctx); err != nil {
 		return err
@@ -56,4 +59,10 @@ func (m *TxManager) WithinTx(ctx context.Context, fn func(context.Context) error
 		return fmt.Errorf("%w: %w", usecase.ErrCommitUncertain, err)
 	}
 	return nil
+}
+
+func (m *TxManager) rollback(parent context.Context, tx pgx.Tx) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), rollbackTimeout)
+	defer cancel()
+	_ = tx.Rollback(ctx)
 }

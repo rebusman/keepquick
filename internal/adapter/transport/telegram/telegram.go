@@ -24,13 +24,18 @@ import (
 const (
 	apiURL    = "https://api.telegram.org"
 	textLimit = 4000
+
+	maxDeliveryAttempts = 5
+	deliveryDeadline    = 2 * time.Minute
 )
 
 // Options содержит настройки Telegram-транспорта.
 type Options struct {
+	MaxResponseBytes  int64
 	Token, BaseURL    string
 	Client, Downloads *http.Client
 	CommandTimeout    time.Duration
+	SendTimeout       time.Duration
 	Logger            *slog.Logger
 }
 
@@ -44,6 +49,9 @@ type Bot struct {
 func New(handler transport.Handler, opts Options) *Bot {
 	if opts.BaseURL == "" {
 		opts.BaseURL = apiURL
+	}
+	if opts.SendTimeout <= 0 {
+		opts.SendTimeout = opts.CommandTimeout
 	}
 	return &Bot{handler: handler, opts: opts}
 }
@@ -104,6 +112,10 @@ func (b *Bot) handleUpdate(ctx context.Context, update Update, retry bool) error
 	if req.Text == "" {
 		req.Text = msg.Caption
 	}
+	if b.opts.Logger != nil && req.Attachment != nil {
+		b.opts.Logger.DebugContext(ctx, "Telegram attachment classified",
+			"event_id", update.ID, "size", req.Attachment.Size, "has_format", req.Attachment.Format != "")
+	}
 	response := b.handler.Handle(commandCtx, req)
 	return b.send(ctx, sender, response, retry)
 }
@@ -155,40 +167,83 @@ func (b *Bot) Send(ctx context.Context, externalID string, response command.Resp
 }
 
 func (b *Bot) send(ctx context.Context, recipient string, response command.Response, retry bool) error {
+	if retry {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, deliveryDeadline)
+		defer cancel()
+	}
+	remaining := maxDeliveryAttempts
+	if b.opts.Logger != nil {
+		b.opts.Logger.DebugContext(
+			ctx,
+			"sending Telegram response",
+			"parts",
+			len(response.Parts),
+			"retry",
+			retry,
+		)
+	}
+	var oversized error
 	for _, part := range response.Parts {
-		err := b.deliver(ctx, retry, func(attempt context.Context) error {
+		err := b.deliver(ctx, retry, &remaining, func(attempt context.Context) error {
 			return b.form(attempt, "sendMessage", url.Values{"chat_id": {recipient}, "text": {part}}, nil)
 		})
+		if errors.Is(err, transport.ErrResponseTooLarge) {
+			oversized = err
+			continue
+		}
 		if err != nil {
 			return err
 		}
 	}
 	if response.File == nil {
-		return nil
+		return oversized
 	}
 	data, mediaType, err := transport.Multipart(response.File, "document", map[string]string{"chat_id": recipient})
 	if err != nil {
 		return fmt.Errorf("telegram document: %w", err)
 	}
-	return b.deliver(ctx, retry, func(attempt context.Context) error {
+	err = b.deliver(ctx, retry, &remaining, func(attempt context.Context) error {
 		return b.call(attempt, "sendDocument", mediaType, bytes.NewReader(data.Bytes()), nil)
 	})
+	if err == nil {
+		return oversized
+	}
+	return err
 }
 
-func (b *Bot) deliver(ctx context.Context, retry bool, send func(context.Context) error) error {
+func (b *Bot) deliver(ctx context.Context, retry bool, remaining *int, send func(context.Context) error) error {
+	var lastErr error
 	for ctx.Err() == nil {
-		attempt, cancel := context.WithTimeout(ctx, b.opts.CommandTimeout)
+		if retry {
+			if *remaining <= 0 {
+				return errors.New("telegram delivery: response attempt limit reached")
+			}
+			*remaining--
+		}
+		attempt, cancel := context.WithTimeout(ctx, b.opts.SendTimeout)
 		err := send(attempt)
 		cancel()
+		if err != nil && retry && errors.Is(err, transport.ErrResponseTooLarge) && b.opts.Logger != nil {
+			b.opts.Logger.WarnContext(ctx, "confirmation exceeds response limit, not retrying",
+				"max_response_bytes", b.opts.MaxResponseBytes)
+		}
 		if err == nil || !retry || permanentDeliveryError(err) {
 			return err
 		}
+		lastErr = err
+		if *remaining == 0 {
+			return fmt.Errorf("telegram delivery: gave up after %d attempts: %w", maxDeliveryAttempts, err)
+		}
 		waitToRetry(ctx, err)
 	}
-	return fmt.Errorf("telegram delivery: %w", ctx.Err())
+	return fmt.Errorf("telegram delivery: %w", errors.Join(ctx.Err(), lastErr))
 }
 
 func permanentDeliveryError(err error) bool {
+	if errors.Is(err, transport.ErrResponseTooLarge) {
+		return true
+	}
 	status, ok := errors.AsType[transport.StatusError](err)
 	return ok && status < http.StatusInternalServerError &&
 		status != http.StatusRequestTimeout && status != http.StatusTooManyRequests
@@ -240,17 +295,12 @@ func (b *Bot) call(ctx context.Context, method, mediaType string, data io.Reader
 			RetryAfter int64 `json:"retry_after"`
 		} `json:"parameters"`
 	}
-	responseErr := transport.Decode(b.opts.Client, req, &reply)
+	responseErr := transport.Decode(b.opts.Client, req, &reply, b.opts.MaxResponseBytes)
 	if responseErr == nil && !reply.OK && reply.Code > 0 {
 		responseErr = transport.StatusError(reply.Code)
 	}
 	if responseErr != nil {
-		if status, ok := errors.AsType[transport.StatusError](responseErr); ok &&
-			status == http.StatusTooManyRequests && reply.Parameters.RetryAfter > 0 {
-			seconds := min(reply.Parameters.RetryAfter, math.MaxInt64/int64(time.Second))
-			responseErr = &rateLimitError{cause: responseErr, delay: time.Duration(seconds) * time.Second}
-		}
-		return fmt.Errorf("telegram %s response: %w", method, responseErr)
+		return fmt.Errorf("telegram %s response: %w", method, withRetryDelay(responseErr, reply.Parameters.RetryAfter))
 	}
 	if !reply.OK {
 		return fmt.Errorf("telegram %s: %w", method, transport.ErrProtocol)
@@ -259,4 +309,12 @@ func (b *Bot) call(ctx context.Context, method, mediaType string, data io.Reader
 		return transport.ErrProtocol
 	}
 	return nil
+}
+
+func withRetryDelay(err error, retryAfter int64) error {
+	if errors.Is(err, transport.StatusError(http.StatusTooManyRequests)) && retryAfter > 0 {
+		seconds := min(retryAfter, math.MaxInt64/int64(time.Second))
+		return &rateLimitError{cause: err, delay: time.Duration(seconds) * time.Second}
+	}
+	return err
 }

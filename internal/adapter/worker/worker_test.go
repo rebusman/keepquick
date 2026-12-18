@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.uber.org/goleak"
@@ -102,6 +103,32 @@ func (q *fakeQueue) ExtendLease(_ context.Context, id int64, _ int64, _ time.Dur
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.extendErr
+}
+
+func (q *fakeQueue) setExtendErr(err error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.extendErr = err
+}
+
+type fakeClock struct {
+	mu   sync.Mutex
+	now  time.Time
+	step time.Duration
+}
+
+func newFakeClock(start time.Time) *fakeClock { return &fakeClock{now: start} }
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) advance() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(c.step)
 }
 
 type fakeProcessor struct {
@@ -242,6 +269,74 @@ func TestHeartbeatExtendsAndCancelsOnLeaseLost(t *testing.T) {
 
 	waitSignal(t, p.returned, "lease-lost must cancel the step")
 	close(p.release)
+}
+
+func TestHeartbeatRetriesTransientError(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	q := newFakeQueue()
+	q.setExtendErr(errors.New("database is starting up"))
+	p := newFakeProcessor()
+	ctrl := newTickerControl()
+	const lease = 3 * time.Second
+	r := startWorker(t, q, p, worker.Options{
+		Count: 1, PollInterval: 2 * time.Second, Lease: lease, StepTimeout: 5 * time.Second,
+		NewTicker: ctrl.factory,
+	})
+
+	r.w.Wake()
+	waitSignal(t, q.claimSignal, "first claim expected")
+	waitSignal(t, p.entered, "processor should start the step")
+	hb := ctrl.waitCreated(t, lease/3)
+
+	hb.tick()
+	waitSignal(t, q.extendSignal, "heartbeat did not attempt the first extension")
+	select {
+	case <-p.returned:
+		t.Fatal("transient extend error must not cancel the step")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	q.setExtendErr(nil)
+	hb.tick()
+	waitSignal(t, q.extendSignal, "heartbeat did not retry the extension")
+
+	close(p.release)
+	waitSignal(t, p.returned, "step must continue after a successful retry")
+}
+
+func TestHeartbeatCancelsStepOnLeaseExpiry(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	q := newFakeQueue()
+	q.setExtendErr(errors.New("database is down"))
+	p := newFakeProcessor()
+	ctrl := newTickerControl()
+	clock := newFakeClock(time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC))
+	clock.step = time.Second
+	const lease = 3 * time.Second
+	r := startWorker(t, q, p, worker.Options{
+		Count: 1, PollInterval: 2 * time.Second, Lease: lease, StepTimeout: time.Minute,
+		NewTicker: ctrl.factory, Now: clock.Now,
+	})
+
+	r.w.Wake()
+	waitSignal(t, q.claimSignal, "first claim expected")
+	waitSignal(t, p.entered, "processor should start the step")
+	hb := ctrl.waitCreated(t, lease/3)
+
+	hb.tick()
+	waitSignal(t, q.extendSignal, "heartbeat did not attempt the first extension")
+	select {
+	case <-p.returned:
+		t.Fatal("extend error before lease expiry must not cancel the step")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	for range 4 {
+		clock.advance()
+	}
+	hb.tick()
+
+	waitSignal(t, p.returned, "expired lease must cancel the step")
 }
 
 func TestShutdownNoLeaks(t *testing.T) {
@@ -402,4 +497,51 @@ func TestWorkerNotificationYieldsToShutdown(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("worker lifecycle must finish within the shutdown budget, not wait NOTIFY_TIMEOUT")
 	}
+}
+
+type stalledQueue struct {
+	*fakeQueue
+
+	release chan struct{}
+}
+
+func (q stalledQueue) ExtendLease(ctx context.Context, id, _ int64, _ time.Duration) error {
+	q.extendSignal <- id
+	<-ctx.Done()
+	<-q.release
+	return ctx.Err()
+}
+
+type stepCause chan error
+
+func (p stepCause) ProcessJob(ctx context.Context, _ domain.Job) (domain.JobStatus, error) {
+	<-ctx.Done()
+	p <- context.Cause(ctx)
+	return "", ctx.Err()
+}
+
+func TestHeartbeatStalledExtension(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := stalledQueue{fakeQueue: newFakeQueue(), release: make(chan struct{})}
+		defer close(q.release)
+		cause := make(stepCause, 1)
+		r := startWorker(
+			t,
+			q,
+			cause,
+			worker.Options{Count: 1, Lease: 3 * time.Second, PollInterval: time.Hour, StepTimeout: time.Minute},
+		)
+		r.w.Wake()
+		waitSignal(t, q.extendSignal, "no extension")
+		<-time.After(2100 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case err := <-cause:
+			if !errors.Is(err, domain.ErrLeaseLost) {
+				t.Fatalf("step cause = %v", err)
+			}
+		default:
+			t.Fatal("step still active after lease expiry")
+		}
+	})
 }

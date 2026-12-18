@@ -24,9 +24,13 @@ type Handler interface {
 }
 
 // ErrProtocol означает неожиданный ответ платформы.
+const maxDecodeBody = 4 << 20
+
 var ErrProtocol = errors.New("invalid platform response")
 
 // StatusError содержит только код ответа платформы.
+var ErrResponseTooLarge = fmt.Errorf("%w: response too large", ErrProtocol)
+
 type StatusError int
 
 // Error возвращает код ответа платформы.
@@ -35,20 +39,31 @@ func (s StatusError) Error() string {
 }
 
 // Decode выполняет запрос и разбирает JSON без передачи URL и тела ответа в ошибки.
-func Decode(client *http.Client, req *http.Request, result any) error {
+func Decode(client *http.Client, req *http.Request, result any, limit int64) error {
 	response, err := open(client, req)
 	if err != nil {
 		return err
 	}
 	defer response.Body.Close()
+	if limit <= 0 {
+		limit = maxDecodeBody
+	}
 	if statusErr := responseStatus(response.StatusCode); statusErr != nil {
 		if response.StatusCode == http.StatusTooManyRequests {
 			const maxErrorBody = 16 << 10
-			_ = json.NewDecoder(io.LimitReader(response.Body, maxErrorBody)).Decode(result)
+			_ = decodeBody(response.Body, result, min(limit, maxErrorBody))
 		}
 		return statusErr
 	}
-	if decodeErr := json.NewDecoder(response.Body).Decode(result); decodeErr != nil {
+	return decodeBody(response.Body, result, limit)
+}
+
+func decodeBody(r io.Reader, result any, limit int64) error {
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if int64(len(body)) > limit {
+		return ErrResponseTooLarge
+	}
+	if err != nil || json.Unmarshal(body, result) != nil {
 		return ErrProtocol
 	}
 	return nil
@@ -126,22 +141,23 @@ func Multipart(file *command.File, field string, fields map[string]string) (*byt
 
 // Format определяет формат по исходному имени или MIME метаданным.
 func Format(name, mediaType string) string {
-	if extension := strings.TrimPrefix(path.Ext(name), "."); extension != "" {
-		return strings.ToLower(extension)
-	}
 	typ, _, _ := mime.ParseMediaType(mediaType)
 	switch typ {
-	case "audio/ogg", "audio/opus":
+	case "audio/ogg", "audio/opus", "application/ogg":
 		return "ogg"
-	case "audio/mpeg":
+	case "audio/mpeg", "audio/mp3":
 		return "mp3"
-	case "audio/mp4", "audio/x-m4a":
+	case "audio/mp4", "audio/m4a", "audio/x-m4a":
 		return "m4a"
-	case "audio/wav", "audio/x-wav":
+	case "audio/wav", "audio/x-wav", "audio/wave":
 		return "wav"
-	case "text/plain":
-		return "txt"
-	default:
-		return ""
 	}
+	extension := strings.ToLower(strings.TrimPrefix(path.Ext(name), "."))
+	if extension == "opus" {
+		return "ogg"
+	}
+	if extension == "" && typ == "text/plain" {
+		return "txt"
+	}
+	return extension
 }

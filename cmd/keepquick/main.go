@@ -90,6 +90,17 @@ func runApp(ctx context.Context, logger *slog.Logger, logOutput io.Writer) error
 		)
 		return fmt.Errorf("load bot configuration: %w", err)
 	}
+	if err = cfg.ValidateOrphanSweep(bots); err != nil {
+		logger.ErrorContext(
+			ctx,
+			"invalid application configuration",
+			"error_code",
+			"config_invalid",
+			"parameter",
+			configParameter(err),
+		)
+		return fmt.Errorf("invalid application configuration: %w", err)
+	}
 	providers, err := config.LoadProviders(cfg)
 	if err != nil {
 		logger.ErrorContext(
@@ -128,6 +139,9 @@ func runApp(ctx context.Context, logger *slog.Logger, logOutput io.Writer) error
 	m := metrics.New()
 	notify := notifier.New(logger)
 	handler, jobs, cleanup, recovery, stats := assemble(cfg, bots, providers, pool, logger, m, notify)
+	bots.MaxResponseBytes = cfg.MaxResponseBytes
+	logger.DebugContext(ctx, "response limits configured", "max_response_bytes", cfg.MaxResponseBytes)
+	bots.CommandBudget = bots.CommandTimeout + bots.DownloadTimeout + cfg.LLMChatTimeout
 	diagnostics := &diagnosticsRuntime{
 		addr: cfg.OpsAddr,
 		opts: httpserver.Options{
@@ -171,7 +185,7 @@ func assemble(
 	logger *slog.Logger,
 	m *metrics.Metrics,
 	notify *notifier.Notifier,
-) (*command.Handler, *worker.Worker, *worker.CleanupWorker, *worker.Recovery, *worker.Stats) {
+) (*command.Handler, *worker.Worker, runner, *worker.Recovery, *worker.Stats) {
 	jobs := postgres.NewJobRepository(pool)
 	tx := postgres.NewTxManager(pool)
 	files := filestore.NewLocalFileStore(cfg.FileStoreDir)
@@ -203,9 +217,11 @@ func assemble(
 	queries := usecase.NewMeetingQueries(reader, bots.PageSize)
 	search := usecase.NewMeetingSearcher(reader, cfg.SearchLimit)
 	chats := usecase.NewChatUseCase(reader, reader, llm, postgres.NewChatRepository(pool, bots.DBTimeout),
-		cfg.LLMContextChars, cfg.LLMChatTimeout)
+		cfg.LLMContextChars, cfg.LLMChatTimeout, usecase.WithChatLogger(logger))
+	events := postgres.NewProcessedEventRepository(pool)
 	handler := command.New(users, uploads, queries, search, chats, manager, command.Options{
-		Formats: cfg.UploadFormats, MaxBytes: cfg.MaxFileSizeBytes, Logger: logger,
+		Delivery: usecase.NewCommandDelivery(events),
+		Formats:  cfg.UploadFormats, MaxBytes: cfg.MaxFileSizeBytes, Logger: logger,
 	})
 	cleanupUseCase := usecase.NewCleanup(postgres.NewCleanupRepository(pool), files, tx, system.Clock{},
 		usecase.CleanupOptions{
@@ -216,13 +232,37 @@ func assemble(
 		PollInterval: cfg.FileCleanupPollInterval,
 		Logger:       logger,
 	})
+	purgeUseCase := usecase.NewProcessedEventsPurge(events,
+		system.Clock{}, cfg.ProcessedEventTTL)
+	purge := worker.NewPurgeWorker(purgeUseCase, worker.PurgeOptions{
+		Interval: cfg.ProcessedEventPurgeInterval, Logger: logger,
+	})
+	sweepUseCase := usecase.NewOrphanSweep(files, postgres.NewFileReferenceRepository(pool),
+		system.Clock{}, cfg.OrphanFileMinAge, logger)
+	sweep := worker.NewSweepWorker(sweepUseCase, worker.SweepOptions{
+		Interval: cfg.OrphanFileSweepInterval, Logger: logger,
+	})
 	recovery := worker.NewRecovery(queue, w, worker.RecoveryOptions{
 		Interval: cfg.RecoveryInterval, QueryTimeout: bots.DBTimeout, Logger: logger,
 	})
 	stats := worker.NewStats(queue, m, worker.StatsOptions{
 		Interval: cfg.QueueStatsInterval, QueryTimeout: bots.DBTimeout, Logger: logger,
 	})
-	return handler, w, cleanup, recovery, stats
+	return handler, w, housekeeping{cleanup, purge, sweep}, recovery, stats
+}
+
+type runner interface {
+	Run(ctx context.Context)
+}
+
+type housekeeping []runner
+
+func (h housekeeping) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	for _, r := range h {
+		wg.Go(func() { r.Run(ctx) })
+	}
+	wg.Wait()
 }
 
 // processOptions собирает опции сценария обработки: опрос speech, политику повторов очереди и
@@ -273,7 +313,10 @@ func processingClients(
 	var speech usecase.SpeechRecognizer = speechmock.New(cfg.TestDataDir, cfg.MockDelay)
 	if cfg.SpeechProvider == "yandex" {
 		speech = yandex.New(files, newHTTPClient(cfg.SpeechTimeout), yandex.Options{
-			APIKey: providers.YandexKey.Value(), FolderID: providers.YandexFolder, Model: providers.YandexModel,
+			MaxResponseBytes: cfg.MaxResponseBytes,
+			APIKey:           providers.YandexKey.Value(),
+			FolderID:         providers.YandexFolder,
+			Model:            providers.YandexModel,
 		})
 	}
 	var llm llmClient = llmmock.New(cfg.MockDelay)
@@ -281,7 +324,7 @@ func processingClients(
 		llm = llmopenai.New(
 			&http.Client{Timeout: max(cfg.LLMSummaryTimeout, cfg.LLMChatTimeout)},
 			providers.LLMURL, providers.LLMKey.Value(), providers.LLMModel,
-		)
+		).WithMaxResponseBytes(cfg.MaxResponseBytes)
 	}
 	return speech, llm
 }
@@ -291,7 +334,7 @@ func runBots(
 	cfg config.Bots,
 	handler *command.Handler,
 	jobs *worker.Worker,
-	cleanup *worker.CleanupWorker,
+	cleanup runner,
 	recovery *worker.Recovery,
 	logger *slog.Logger,
 	diagnostics *diagnosticsRuntime,
@@ -325,43 +368,16 @@ func runBots(
 	registerSenders(notify, telegramBot, vkBot)
 
 	var workers sync.WaitGroup
-	workers.Go(func() { jobs.Run(ctx) })
-	if cleanup != nil {
-		workers.Go(func() { cleanup.Run(ctx) })
-	}
-	if recovery != nil {
-		workers.Go(func() { recovery.Run(ctx) })
-	}
-	if telegramBot != nil {
-		workers.Go(func() { telegramBot.Run(ctx) })
-	}
+	startBackground(ctx, &workers, jobs, cleanup, recovery, telegramBot, stats)
 	var servers []func() error
 	if ops != nil {
 		servers = append(servers, func() error { return ops.Run(ctx, opsListener) })
-	}
-	if stats != nil {
-		workers.Go(func() { stats.Run(ctx) })
 	}
 	if server != nil {
 		servers = append(servers, func() error { return server.Serve(listener) })
 	}
 	serveErr := startHTTPServers(&workers, servers)
-	var runErr error
-	select {
-	case <-parent.Done():
-	case err := <-serveErr:
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			runErr = fmt.Errorf("HTTP server: %w", err)
-		}
-	}
-	cancel()
-	if server != nil {
-		shutdown, stop := context.WithTimeout(context.WithoutCancel(ctx), cfg.ShutdownTimeout)
-		defer stop()
-		if err := server.Shutdown(shutdown); err != nil {
-			runErr = errors.Join(runErr, err, server.Close())
-		}
-	}
+	runErr := waitForShutdown(ctx, cancel, cfg.ShutdownTimeout, server, serveErr)
 	workers.Wait()
 	if logger != nil {
 		logger.InfoContext(ctx, "application stopped", "component", "main")
@@ -409,12 +425,21 @@ func startHTTPServers(workers *sync.WaitGroup, servers []func() error) <-chan er
 func newTelegramBot(cfg config.Bots, handler *command.Handler, logger *slog.Logger) *telegram.Bot {
 	const minimumPollTimeout = 30 * time.Second
 	return telegram.New(handler, telegram.Options{
-		Token:          cfg.TelegramToken.Value(),
-		CommandTimeout: cfg.CommandTimeout,
-		Logger:         logger,
-		Client:         newHTTPClient(max(minimumPollTimeout, cfg.CommandTimeout)),
-		Downloads:      newHTTPClient(cfg.DownloadTimeout),
+		MaxResponseBytes: cfg.MaxResponseBytes,
+		Token:            cfg.TelegramToken.Value(),
+		CommandTimeout:   commandBudget(cfg),
+		SendTimeout:      cfg.SendTimeout,
+		Logger:           logger,
+		Client:           newHTTPClient(max(minimumPollTimeout, cfg.SendTimeout)),
+		Downloads:        newHTTPClient(cfg.DownloadTimeout),
 	})
+}
+
+func commandBudget(cfg config.Bots) time.Duration {
+	if cfg.CommandBudget > 0 {
+		return cfg.CommandBudget
+	}
+	return cfg.CommandTimeout
 }
 
 // registerSenders подключает включённые транспорты к notifier; отключённый транспорт не
@@ -433,16 +458,67 @@ func vkServer(
 ) (*http.Server, *vk.Bot) {
 	const callbackWriteMargin = time.Second
 	bot := vk.New(handler, vk.Options{
-		Token: cfg.VKToken.Value(), Secret: cfg.VKSecret.Value(), Confirmation: cfg.VKConfirmation.Value(),
-		CommandTimeout: cfg.CommandTimeout, Logger: logger,
-		Client: newHTTPClient(cfg.CommandTimeout), Downloads: newHTTPClient(cfg.DownloadTimeout),
+		MaxResponseBytes: cfg.MaxResponseBytes,
+		Token:            cfg.VKToken.Value(), Secret: cfg.VKSecret.Value(), Confirmation: cfg.VKConfirmation.Value(),
+		CommandTimeout: commandBudget(cfg), SendTimeout: cfg.SendTimeout, Logger: logger,
+		Client: newHTTPClient(cfg.SendTimeout), Downloads: newHTTPClient(cfg.DownloadTimeout),
 	})
 	mux := http.NewServeMux()
 	mux.Handle("/vk/callback", bot)
 	return &http.Server{
 		Handler: mux, ReadHeaderTimeout: cfg.CommandTimeout, ReadTimeout: cfg.CommandTimeout,
-		WriteTimeout: cfg.CommandTimeout + cfg.CommandTimeout + callbackWriteMargin,
+		WriteTimeout: commandBudget(cfg) + cfg.SendTimeout + callbackWriteMargin,
 		IdleTimeout:  cfg.CommandTimeout,
 		BaseContext:  func(net.Listener) context.Context { return ctx },
 	}, bot
+}
+
+func startBackground(
+	ctx context.Context,
+	wg *sync.WaitGroup,
+	jobs *worker.Worker,
+	cleanup runner,
+	recovery *worker.Recovery,
+	bot *telegram.Bot,
+	stats *worker.Stats,
+) {
+	wg.Go(func() { jobs.Run(ctx) })
+	if cleanup != nil {
+		wg.Go(func() { cleanup.Run(ctx) })
+	}
+	if recovery != nil {
+		wg.Go(func() { recovery.Run(ctx) })
+	}
+	if bot != nil {
+		wg.Go(func() { bot.Run(ctx) })
+	}
+	if stats != nil {
+		wg.Go(func() { stats.Run(ctx) })
+	}
+}
+
+func waitForShutdown(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	timeout time.Duration,
+	server *http.Server,
+	served <-chan error,
+) error {
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case err := <-served:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			runErr = fmt.Errorf("HTTP server: %w", err)
+		}
+	}
+	cancel()
+	if server != nil {
+		shutdown, stop := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		defer stop()
+		if err := server.Shutdown(shutdown); err != nil {
+			return errors.Join(runErr, err, server.Close())
+		}
+	}
+	return runErr
 }

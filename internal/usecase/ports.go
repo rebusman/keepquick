@@ -20,7 +20,7 @@ type UserRepository interface {
 // MeetingRepository создаёт встречу и проверяет её существование у владельца.
 type MeetingRepository interface {
 	// FindIDByEvent возвращает domain.ErrNotFound при отсутствии события.
-	FindIDByEvent(ctx context.Context, owner int64, eventID string) (int64, error)
+	FindEvent(ctx context.Context, owner int64, eventID string) (ProcessedEvent, error)
 	Create(ctx context.Context, owner int64, meeting domain.Meeting) (domain.Meeting, error)
 	Exists(ctx context.Context, owner int64, id int64) (bool, error)
 	// Delete удаляет встречу владельца и ставит задание очистки файла одной SQL-командой.
@@ -191,6 +191,19 @@ type FileStore interface {
 }
 
 // SampleSource открывает образец только внутри каталога тестовых данных.
+type StoredFile struct {
+	Key     string
+	ModTime time.Time
+}
+
+type FileLister interface {
+	List(ctx context.Context, batch int, yield func([]StoredFile) error) error
+}
+
+type FileReferences interface {
+	ReferencedKeys(ctx context.Context, keys []string) ([]string, error)
+}
+
 type SampleSource interface {
 	Open(ctx context.Context, name string) (io.ReadCloser, error)
 }
@@ -238,4 +251,18 @@ type UploadInput struct {
 type UploadResult struct {
 	ID     int64
 	Status domain.JobStatus
+}
+
+type ProcessedEvent struct {
+	MeetingID int64
+	Status    domain.JobStatus
+	Deleted   bool
+}
+
+type ProcessedEventPurger interface {
+	PurgeProcessedEvents(ctx context.Context, before time.Time) (int64, error)
+}
+
+type CommandEvents interface {
+	ClaimCommand(ctx context.Context, owner int64, eventID string) (bool, error)
 }

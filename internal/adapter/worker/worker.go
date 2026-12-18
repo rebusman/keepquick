@@ -5,6 +5,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -48,6 +49,12 @@ type Options struct {
 }
 
 // Worker захватывает задачи в пределах свободных мест и обрабатывает их фиксированным пулом.
+type claimedJob struct {
+	domain.Job
+
+	expiresAt time.Time
+}
+
 type Worker struct {
 	now       func() time.Time
 	logger    *slog.Logger
@@ -61,7 +68,7 @@ type Worker struct {
 	step      time.Duration
 	newTicker func(time.Duration) Ticker
 
-	jobs   chan domain.Job
+	jobs   chan claimedJob
 	wakeup chan struct{}
 	free   chan struct{}
 	wg     sync.WaitGroup
@@ -73,10 +80,7 @@ func New(q Queue, p Processor, opts Options) *Worker {
 	if now == nil {
 		now = time.Now
 	}
-	newTicker := opts.NewTicker
-	if newTicker == nil {
-		newTicker = defaultTicker
-	}
+	newTicker := tickerFactory(opts.NewTicker)
 	free := make(chan struct{}, opts.Count)
 	for range opts.Count {
 		free <- struct{}{}
@@ -86,7 +90,7 @@ func New(q Queue, p Processor, opts Options) *Worker {
 		queue: q, processor: p,
 		n: opts.Count, poll: opts.PollInterval, lease: opts.Lease, step: opts.StepTimeout,
 		newTicker: newTicker,
-		jobs:      make(chan domain.Job, opts.Count),
+		jobs:      make(chan claimedJob, opts.Count),
 		wakeup:    make(chan struct{}, 1),
 		free:      free,
 	}
@@ -147,12 +151,15 @@ func (w *Worker) workerLoop(ctx context.Context) {
 }
 
 // process ведёт задачу шагами до completed/failed; heartbeat продлевает аренду и отменяет шаг при её утрате.
-func (w *Worker) process(ctx context.Context, j domain.Job) {
+func (w *Worker) process(ctx context.Context, j claimedJob) {
 	ctx = usecase.WithLogAttrs(ctx, slog.String("component", "worker"),
 		slog.Int64("job_id", j.ID), slog.Int64("meeting_id", j.MeetingID), slog.Int("attempt", j.Attempts))
 	if w.metrics != nil {
 		w.metrics.WorkerBusy(1)
 		defer w.metrics.WorkerBusy(-1)
+	}
+	if !w.now().Before(j.expiresAt) {
+		return
 	}
 	jobCtx, cancelCause := context.WithCancelCause(ctx)
 	hbDone := w.startHeartbeat(jobCtx, j, cancelCause)
@@ -163,19 +170,10 @@ func (w *Worker) process(ctx context.Context, j domain.Job) {
 	for {
 		stepCtx, stepCancel := context.WithTimeout(jobCtx, w.step)
 		started := w.now()
-		status, err := w.processor.ProcessJob(stepCtx, j)
+		status, err := w.processor.ProcessJob(stepCtx, j.Job)
 		duration := w.now().Sub(started)
 		stepCancel()
-		if w.metrics != nil {
-			w.metrics.StepFinished(stepName(j.Status), duration)
-			if err == nil && (status == domain.StatusCompleted || status == domain.StatusFailed) {
-				w.metrics.JobFinished(string(status))
-			}
-		}
-		if w.logger != nil {
-			w.logger.InfoContext(jobCtx, "job step finished", "status", j.Status,
-				"next_status", status, "duration_ms", duration.Milliseconds())
-		}
+		w.recordStep(jobCtx, j.Status, status, duration, err)
 		if err != nil {
 			return
 		}
@@ -186,29 +184,57 @@ func (w *Worker) process(ctx context.Context, j domain.Job) {
 	}
 }
 
-func (w *Worker) startHeartbeat(ctx context.Context, j domain.Job, cancel context.CancelCauseFunc) <-chan struct{} {
+func (w *Worker) startHeartbeat(ctx context.Context, j claimedJob, cancel context.CancelCauseFunc) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		t := w.newTicker(w.lease / heartbeatDivisor)
 		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
+		for ctx.Err() == nil {
+			started, ok := w.renewBeforeExpiry(ctx, j, t, cancel)
+			if !ok {
 				return
-			case <-t.C():
-				err := w.queue.ExtendLease(ctx, j.ID, j.ClaimID, w.lease)
-				if errors.Is(err, domain.ErrLeaseLost) {
-					cancel(domain.ErrLeaseLost)
-					return
-				}
-				if err != nil {
-					return
-				}
 			}
+			j.expiresAt = started.Add(w.lease)
 		}
 	}()
 	return done
+}
+
+func (w *Worker) renewBeforeExpiry(
+	ctx context.Context,
+	j claimedJob,
+	t Ticker,
+	cancel context.CancelCauseFunc,
+) (time.Time, bool) {
+	fired := make(chan struct{})
+	timer := time.AfterFunc(j.expiresAt.Sub(w.now()), func() { cancel(domain.ErrLeaseLost); close(fired) })
+	defer func() {
+		if !timer.Stop() {
+			<-fired
+		}
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return time.Time{}, false
+		case <-t.C():
+		}
+		started := w.now()
+		remaining := j.expiresAt.Sub(started)
+		if remaining <= 0 {
+			cancel(domain.ErrLeaseLost)
+			return time.Time{}, false
+		}
+		err := w.extend(ctx, j.Job, remaining)
+		if errors.Is(err, domain.ErrLeaseLost) || !w.now().Before(j.expiresAt) {
+			cancel(domain.ErrLeaseLost)
+			return time.Time{}, false
+		}
+		if err == nil {
+			return started, true
+		}
+	}
 }
 
 func (w *Worker) dispatch(ctx context.Context) {
@@ -242,6 +268,7 @@ drain:
 	if acquired == 0 {
 		return
 	}
+	expiresAt := w.now().Add(w.lease)
 	jobs, err := w.queue.ClaimJobs(ctx, acquired, w.lease)
 	if err != nil {
 		if w.logger != nil {
@@ -253,7 +280,7 @@ drain:
 	}
 	for _, j := range jobs {
 		select {
-		case w.jobs <- j:
+		case w.jobs <- claimedJob{Job: j, expiresAt: expiresAt}:
 		case <-ctx.Done():
 			w.returnSlots(acquired - len(jobs))
 			return
@@ -287,3 +314,53 @@ func (r realTicker) C() <-chan time.Time { return r.t.C }
 func (r realTicker) Stop() { r.t.Stop() }
 
 func defaultTicker(d time.Duration) Ticker { return realTicker{t: time.NewTicker(d)} }
+
+func (w *Worker) recordStep(ctx context.Context, current, status domain.JobStatus, duration time.Duration, err error) {
+	if w.metrics != nil {
+		w.metrics.StepFinished(stepName(current), duration)
+		if err == nil && (status == domain.StatusCompleted || status == domain.StatusFailed) {
+			w.metrics.JobFinished(string(status))
+		}
+	}
+	if w.logger != nil {
+		w.logger.InfoContext(
+			ctx,
+			"job step finished",
+			"status",
+			current,
+			"next_status",
+			status,
+			"duration_ms",
+			duration.Milliseconds(),
+		)
+	}
+}
+
+func (w *Worker) extend(ctx context.Context, j domain.Job, remaining time.Duration) error {
+	attempt, stop := context.WithTimeout(ctx, remaining)
+	defer stop()
+	err := w.queue.ExtendLease(attempt, j.ID, j.ClaimID, w.lease)
+	if w.logger != nil {
+		w.logger.DebugContext(
+			ctx,
+			"heartbeat",
+			"job_id",
+			j.ID,
+			"confirmed",
+			err == nil,
+			"remaining",
+			remaining,
+		)
+	}
+	if err != nil {
+		return fmt.Errorf("heartbeat: %w", err)
+	}
+	return nil
+}
+
+func tickerFactory(newTicker func(time.Duration) Ticker) func(time.Duration) Ticker {
+	if newTicker == nil {
+		return defaultTicker
+	}
+	return newTicker
+}

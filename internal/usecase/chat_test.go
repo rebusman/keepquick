@@ -4,6 +4,8 @@ package usecase
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -107,6 +109,7 @@ func TestAskQuestionArchive(t *testing.T) {
 		t.Fatalf("answer = %+v, %v", got, err)
 	}
 	if search.calls != 1 || search.owner != 10 || search.query.Query != "Что решили по релизу?" ||
+		!slices.Equal(search.query.Keywords, []string{"решили", "релизу"}) ||
 		search.query.Limit != maxChatMeetings {
 		t.Fatalf("search received owner=%d query=%+v calls=%d", search.owner, search.query, search.calls)
 	}
@@ -314,4 +317,59 @@ func TestAskQuestionAnswerTimeout(t *testing.T) {
 			t.Fatal("таймаут не сохраняется в истории")
 		}
 	})
+}
+
+func TestQuestionKeywords(t *testing.T) {
+	got := questionKeywords("Когда состоится релиз? Релиз or 2026 и Go, ИИ, БД, QA на Go")
+	want := []string{"состоится", "релиз", "2026", "go", "ии", "бд", "qa"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("keywords = %v, want %v", got, want)
+	}
+}
+
+func TestAskQuestionOnlyStopWords(t *testing.T) {
+	search, content, llm, history, c := chatFixture(12000)
+	search.hits = []SearchHit{{ID: 1}}
+	content.content[1] = chatContent()
+	got, err := c.AskQuestion(t.Context(), 10, 0, "Что это было?")
+	if err != nil || got.Answer != "" || len(got.Sources) != 0 {
+		t.Fatalf("answer = %+v, %v", got, err)
+	}
+	if search.calls != 0 || len(content.calls) != 0 || llm.calls != 0 || len(history.saved) != 0 {
+		t.Fatalf("search=%d content=%v llm=%d history=%d", search.calls, content.calls, llm.calls, len(history.saved))
+	}
+}
+
+func TestAskQuestionOnlyStopWordsLogsSkip(t *testing.T) {
+	var logs strings.Builder
+	search, _, _, _, _ := chatFixture(12000)
+	c := NewChatUseCase(search, &chatContentFake{}, &answerFake{}, &historyFake{}, 12000, time.Minute,
+		WithChatLogger(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))))
+	if _, err := c.AskQuestion(t.Context(), 10, 0, "Что это было?"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), "question has no keywords") ||
+		strings.Contains(logs.String(), "[FIX") || strings.Contains(logs.String(), "было") {
+		t.Fatalf("log = %q", logs.String())
+	}
+}
+
+func TestAskQuestionIncludesSummaryLists(t *testing.T) {
+	_, content, llm, _, c := chatFixture(12000)
+	meeting := chatContent()
+	meeting.Transcript = nil
+	meeting.Summary.ActionItems = []string{"Иван готовит миграцию"}
+	meeting.Summary.Decisions = []string{"Релиз в пятницу"}
+	content.content[42] = meeting
+	if _, err := c.AskQuestion(t.Context(), 10, 42, "Кто готовит миграцию?"); err != nil {
+		t.Fatal(err)
+	}
+	var sb strings.Builder
+	for _, doc := range llm.docs {
+		sb.WriteString(doc.Text)
+	}
+	all := sb.String()
+	if !strings.Contains(all, "Иван готовит миграцию") || !strings.Contains(all, "Релиз в пятницу") {
+		t.Fatalf("списки выжимки не попали в контекст: %q", all)
+	}
 }

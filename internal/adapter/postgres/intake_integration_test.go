@@ -103,7 +103,7 @@ func TestIntakeVoiceAndSample(t *testing.T) {
 	require.NoError(t, err)
 
 	res, err := f.upload.UploadMeeting(ctx, user.ID, usecase.UploadInput{
-		Format: "ogg", MIME: "audio/ogg", Content: strings.NewReader("voice bytes"),
+		Format: "ogg", MIME: "audio/ogg", Content: strings.NewReader("OggSvoice bytes"),
 	})
 	require.NoError(t, err)
 	require.NotZero(t, res.ID)
@@ -119,12 +119,12 @@ func TestIntakeVoiceAndSample(t *testing.T) {
 	require.Equal(t, user.ID, owner)
 	require.Empty(t, sourceName)
 	require.Equal(t, "audio/ogg", mime)
-	require.Equal(t, int64(len("voice bytes")), size)
+	require.Equal(t, int64(len("OggSvoice bytes")), size)
 	require.NotEmpty(t, fileKey)
 
 	data, err := os.ReadFile(filepath.Join(f.fileDir, fileKey))
 	require.NoError(t, err)
-	require.Equal(t, "voice bytes", string(data))
+	require.Equal(t, "OggSvoice bytes", string(data))
 
 	require.Equal(t, 1, countRows(ctx, t, f.pool, `SELECT count(*) FROM jobs WHERE meeting_id = $1`, res.ID))
 	var status string
@@ -144,7 +144,7 @@ func TestIntakeVoiceAndSample(t *testing.T) {
 	require.Nil(t, fromStatus)
 	require.Equal(t, "created", toStatus)
 
-	require.NoError(t, os.WriteFile(filepath.Join(f.sampleDir, "standup.ogg"), []byte("sample audio"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(f.sampleDir, "standup.ogg"), []byte("OggSsample audio"), 0o600))
 	sampleRes, err := f.upload.UploadSample(ctx, user.ID, "standup.ogg", "load-1")
 	require.NoError(t, err)
 	var sampleName string
@@ -179,7 +179,7 @@ func TestIntakeConcurrentDuplicate(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			results[i], errs[i] = f.upload.UploadMeeting(ctx, user.ID, usecase.UploadInput{
-				Format: "ogg", SourceEventID: "evt-dup", Content: strings.NewReader("dup data"),
+				Format: "ogg", SourceEventID: "evt-dup", Content: strings.NewReader("OggSdup data"),
 			})
 		}(i)
 	}
@@ -205,6 +205,37 @@ func TestIntakeConcurrentDuplicate(t *testing.T) {
 	require.Equal(t, 1, f.signal.wakes)
 }
 
+func TestRedeliveryAfterDeleteAndPurge(t *testing.T) {
+	f := newIntakeFixture(t)
+	ctx := t.Context()
+	user, err := f.users.RegisterUser(ctx, domain.PlatformTelegram, "tg-reg")
+	require.NoError(t, err)
+	in := func() usecase.UploadInput {
+		return usecase.UploadInput{Format: "ogg", SourceEventID: "evt-reg", Content: strings.NewReader("OggSreg data")}
+	}
+	first, err := f.upload.UploadMeeting(ctx, user.ID, in())
+	require.NoError(t, err)
+
+	again, err := f.upload.UploadMeeting(ctx, user.ID, in())
+	require.NoError(t, err)
+	require.Equal(t, first.ID, again.ID)
+	require.Equal(t, domain.StatusCreated, again.Status)
+
+	require.NoError(t, usecase.NewDeleteMeeting(postgres.NewMeetingRepository(f.pool), postgres.NewTxManager(f.pool)).
+		DeleteMeeting(ctx, user.ID, first.ID))
+	deleted, err := f.upload.UploadMeeting(ctx, user.ID, in())
+	require.ErrorIs(t, err, domain.ErrEventDeleted)
+	require.Equal(t, first.ID, deleted.ID)
+	require.Zero(t, countRows(ctx, t, f.pool, `SELECT count(*) FROM meetings WHERE user_id = $1`, user.ID))
+
+	purged, err := postgres.NewProcessedEventRepository(f.pool).PurgeProcessedEvents(ctx, time.Now().Add(time.Hour))
+	require.NoError(t, err)
+	require.EqualValues(t, 1, purged)
+	fresh, err := f.upload.UploadMeeting(ctx, user.ID, in())
+	require.NoError(t, err)
+	require.NotEqual(t, first.ID, fresh.ID)
+}
+
 func TestIntakeIndependentUploads(t *testing.T) {
 	f := newIntakeFixture(t)
 	ctx := t.Context()
@@ -215,11 +246,11 @@ func TestIntakeIndependentUploads(t *testing.T) {
 	require.NotEqual(t, userA.ID, userB.ID)
 
 	resA, err := f.upload.UploadMeeting(ctx, userA.ID, usecase.UploadInput{
-		Format: "ogg", SourceEventID: "evt-x", Content: strings.NewReader("a"),
+		Format: "ogg", SourceEventID: "evt-x", Content: strings.NewReader("OggSa"),
 	})
 	require.NoError(t, err)
 	resB, err := f.upload.UploadMeeting(ctx, userB.ID, usecase.UploadInput{
-		Format: "ogg", SourceEventID: "evt-x", Content: strings.NewReader("b"),
+		Format: "ogg", SourceEventID: "evt-x", Content: strings.NewReader("OggSb"),
 	})
 	require.NoError(t, err)
 	require.NotEqual(t, resA.ID, resB.ID, "same event from different owners creates separate meetings")
@@ -227,13 +258,13 @@ func TestIntakeIndependentUploads(t *testing.T) {
 	first, err := f.upload.UploadMeeting(
 		ctx,
 		userA.ID,
-		usecase.UploadInput{Format: "ogg", Content: strings.NewReader("1")},
+		usecase.UploadInput{Format: "ogg", Content: strings.NewReader("OggS1")},
 	)
 	require.NoError(t, err)
 	second, err := f.upload.UploadMeeting(
 		ctx,
 		userA.ID,
-		usecase.UploadInput{Format: "ogg", Content: strings.NewReader("2")},
+		usecase.UploadInput{Format: "ogg", Content: strings.NewReader("OggS2")},
 	)
 	require.NoError(t, err)
 	require.NotEqual(t, first.ID, second.ID, "uploads without event id are independent")
@@ -259,7 +290,7 @@ func TestIntakeRollback(t *testing.T) {
 	_, err = upload.UploadMeeting(
 		ctx,
 		user.ID,
-		usecase.UploadInput{Format: "ogg", Content: strings.NewReader("rollback data")},
+		usecase.UploadInput{Format: "ogg", Content: strings.NewReader("OggSrollback data")},
 	)
 	require.Error(t, err)
 
@@ -336,7 +367,7 @@ func TestCommitNotAppliedRemovesRecording(t *testing.T) {
 				f.signal, nil,
 			)
 			res, uploadErr := upload.UploadMeeting(ctx, user.ID, usecase.UploadInput{
-				Format: "ogg", Content: strings.NewReader("voice"),
+				Format: "ogg", Content: strings.NewReader("OggSvoice"),
 			})
 			require.ErrorIs(t, uploadErr, want)
 			require.NotErrorIs(t, uploadErr, usecase.ErrCommitUncertain)
@@ -368,4 +399,28 @@ func (f *failingJobRepo) Stats(ctx context.Context) (usecase.QueueStats, error) 
 
 func (r beforeCommitJobs) Stats(ctx context.Context) (usecase.QueueStats, error) {
 	return r.inner.Stats(ctx)
+}
+
+func TestPurgeReleasesLiveEvent(t *testing.T) {
+	f := newIntakeFixture(t)
+	ctx := t.Context()
+	u, err := f.users.RegisterUser(ctx, domain.PlatformTelegram, "live")
+	require.NoError(t, err)
+	upload := func() int64 {
+		res, uploadErr := f.upload.UploadMeeting(
+			ctx,
+			u.ID,
+			usecase.UploadInput{Format: "ogg", SourceEventID: "evt", Content: strings.NewReader("OggSdata")},
+		)
+		require.NoError(t, uploadErr)
+		return res.ID
+	}
+	first := upload()
+	n, err := postgres.NewProcessedEventRepository(f.pool).PurgeProcessedEvents(ctx, time.Now().Add(time.Hour))
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+	second := upload()
+	require.NotEqual(t, first, second)
+	require.Equal(t, second, upload())
+	require.Equal(t, 2, countRows(ctx, t, f.pool, `SELECT count(*) FROM meetings WHERE user_id=$1`, u.ID))
 }

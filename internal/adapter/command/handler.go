@@ -75,6 +75,7 @@ type Manager interface {
 
 // Options задаёт лимиты и диагностику обработчика.
 type Options struct {
+	Delivery *usecase.CommandDelivery
 	Formats  []string
 	MaxBytes int64
 	Logger   *slog.Logger
@@ -118,31 +119,55 @@ func (h *Handler) Handle(ctx context.Context, req Request) Response {
 		return h.load(ctx, req, user.ID, "")
 	}
 	name, arg := parse(req.Text)
+	if name == "load" || (name == "" && req.Attachment != nil) {
+		return h.load(ctx, req, user.ID, arg)
+	}
+	if req.Platform == domain.PlatformVK && h.opts.Delivery != nil {
+		return h.vkCommand(ctx, req, user.ID, name, arg)
+	}
+	return h.dispatch(ctx, req, user.ID, name, arg)
+}
+
+func (h *Handler) vkCommand(ctx context.Context, req Request, owner int64, name, arg string) Response {
+	admitted, claimErr := h.opts.Delivery.Admit(ctx, owner, req.SourceEventID)
+	if claimErr != nil {
+		return h.failure(req, "command reservation")
+	}
+	if h.opts.Logger != nil {
+		h.opts.Logger.DebugContext(
+			ctx,
+			"command delivery",
+			"event_id",
+			req.SourceEventID,
+			"admitted",
+			admitted,
+		)
+	}
+	if !admitted {
+		return Response{}
+	}
+	return h.dispatch(ctx, req, owner, name, arg)
+}
+
+func (h *Handler) dispatch(ctx context.Context, req Request, owner int64, name, arg string) Response {
 	switch name {
 	case "start":
 		return plain(welcome)
-	case "help":
-		return plain(help)
-	case "load":
-		return h.load(ctx, req, user.ID, arg)
 	case "list":
-		return h.list(ctx, req, user.ID, arg)
+		return h.list(ctx, req, owner, arg)
 	case "status":
-		return h.status(ctx, req, user.ID, arg)
+		return h.status(ctx, req, owner, arg)
 	case "get":
-		return h.get(ctx, req, user.ID, arg)
+		return h.get(ctx, req, owner, arg)
 	case "find":
-		return h.find(ctx, req, user.ID, arg)
+		return h.find(ctx, req, owner, arg)
 	case "chat":
-		return h.chat(ctx, req, user.ID, arg)
+		return h.chat(ctx, req, owner, arg)
 	case "retry":
-		return h.retry(ctx, req, user.ID, arg)
+		return h.retry(ctx, req, owner, arg)
 	case "delete":
-		return h.delete(ctx, req, user.ID, arg)
-	case "":
-		if req.Attachment != nil {
-			return h.load(ctx, req, user.ID, "")
-		}
+		return h.delete(ctx, req, owner, arg)
+	case "help", "":
 		return plain(help)
 	default:
 		return plain(unknownCommand)

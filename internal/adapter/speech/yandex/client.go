@@ -31,6 +31,7 @@ type AudioSource interface {
 type Options struct {
 	APIKey, FolderID, Model  string
 	SpeechURL, OperationsURL string
+	MaxResponseBytes         int64
 }
 
 // Client отправляет запись и читает состояние и результат операции.
@@ -47,6 +48,9 @@ func New(audio AudioSource, client *http.Client, opts Options) *Client {
 	}
 	if opts.OperationsURL == "" {
 		opts.OperationsURL = defaultOperationsURL
+	}
+	if opts.MaxResponseBytes <= 0 {
+		opts.MaxResponseBytes = usecase.DefaultMaxResponseBytes
 	}
 	httpClient := *client
 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -159,12 +163,22 @@ func (c *Client) request(ctx context.Context, method, endpoint string, body io.R
 		providerErr := usecase.ClassifyHTTPError(resp.StatusCode, resp.Header.Get("Retry-After"))
 		return nil, fmt.Errorf("speechkit: HTTP %d: %w", resp.StatusCode, providerErr)
 	}
+	resp.Body = limitedBody{Reader: usecase.LimitResponse(resp.Body, c.opts.MaxResponseBytes), Closer: resp.Body}
 	return resp, nil
+}
+
+type limitedBody struct {
+	io.Reader
+	io.Closer
 }
 
 func decodeOperation(r io.Reader) (operation, error) {
 	var op operation
-	if err := json.NewDecoder(r).Decode(&op); err != nil {
+	raw, err := io.ReadAll(r)
+	if err == nil {
+		err = json.Unmarshal(raw, &op)
+	}
+	if err != nil {
 		return operation{}, fmt.Errorf("speechkit: operation: %w", usecase.ClassifyBodyError(err))
 	}
 	if op.ID == "" {

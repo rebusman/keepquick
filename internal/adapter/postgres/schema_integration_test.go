@@ -23,11 +23,11 @@ const (
 	sqlCheckViolation  = "23514"
 	sqlFKViolation     = "23503"
 
-	appTableCount = 8
+	appTableCount = 9
 	leaseTTL      = 2 * time.Minute
 	speechWaitTTL = time.Hour
 
-	appTablesList = `'users', 'meetings', 'jobs', 'job_status_history', 'transcripts', 'summaries', 'chat_messages', 'file_cleanup_jobs'`
+	appTablesList = `'users', 'meetings', 'jobs', 'job_status_history', 'transcripts', 'summaries', 'chat_messages', 'file_cleanup_jobs', 'processed_events'`
 )
 
 func TestMigrationLifecycle(t *testing.T) {
@@ -308,6 +308,7 @@ func requireIndexes(t *testing.T, db *sql.DB) {
 		{name: "summaries_tsv_idx", am: "gin", cols: "(tsv)"},
 		{name: "chat_messages_user_idx", am: "btree", cols: "(user_id, created_at DESC)"},
 		{name: "file_cleanup_jobs_ready_idx", am: "btree", cols: "(next_run_at)"},
+		{name: "processed_events_created_idx", am: "btree", cols: "(created_at)"},
 	}
 	for _, e := range expected {
 		var gotAM, indexDef, predicate string

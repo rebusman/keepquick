@@ -19,9 +19,7 @@ version: "2"
 # Запуск через go tool канонический: глобально установленный golangci-lint может
 # быть собран более старым Go и откажется анализировать модуль с текущей версией из go.mod;
 # tools-модуль гарантирует сборку локальным Go и закреплённую версию.
-# Правила depguard для домена, usecase и адаптеров повторяют раздел 5
-# docs/architecture.md (AR-008): новый пакет адаптера добавляется в правило
-# в том же изменении, что и код.
+
 
 run:
   # Таймаут анализа: без него (0) зависший линтер блокирует CI (default: 0).
@@ -73,7 +71,6 @@ linters:
     - bidichk # checks for dangerous unicode character sequences
     - bodyclose # checks whether HTTP response body is closed successfully
     - canonicalheader # checks whether net/http.Header uses canonical header
-    # Включён по docs/architecture.md, раздел 5 (AR-008): контекст наследуется от входа команды.
     - contextcheck # checks the function whether use a non-inherited context
     - copyloopvar # detects places where loop variables are copied (Go 1.22+)
     - cyclop # checks function and package cyclomatic complexity
@@ -146,8 +143,6 @@ linters:
     - usestdlibvars # detects the possibility to use variables/constants from the Go standard library
     - usetesting # reports uses of functions with replacement inside the testing package
     - wastedassign # finds wasted assignment statements
-    # Включён по docs/architecture.md, раздел 5 (AR-008): ошибки внешних пакетов
-    # не покидают адаптер без оборачивания в ошибки usecase (FR-082).
     - wrapcheck # checks that errors returned from external packages are wrapped
     - whitespace # detects leading and trailing whitespace
 
@@ -216,7 +211,6 @@ linters:
       #
       # Default (applies if no custom rules are defined): Only allow $gostd in all files.
       rules:
-        # ---------- Правила зависимостей KeepQuick (docs/architecture.md, раздел 5; AR-008, SC-010) ----------
         # Модуль называется keepquick (без хостинга), поэтому пути в правилах —
         # keepquick/internal/..., а не github.com/<org>/keepquick.
         # Новый пакет адаптера добавляется в правило в том же изменении, что и код.

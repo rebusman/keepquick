@@ -76,7 +76,7 @@ func (a *botAPI) serve(w http.ResponseWriter, r *http.Request) {
 	switch endpoint {
 	case "sample.ogg":
 		a.downloads.Add(1)
-		_, _ = io.WriteString(w, "recording")
+		_, _ = io.WriteString(w, "OggS-recording")
 	case "getFile":
 		_, _ = io.WriteString(w, `{"ok":true,"result":{"file_path":"sample.ogg"}}`)
 	case "sendMessage", "messages.send":
@@ -276,7 +276,11 @@ func botFixture(t *testing.T, pool *pgxpool.Pool) (*command.Handler, *e2eFixture
 		search,
 		chats,
 		manager,
-		command.Options{Formats: []string{"ogg"}, MaxBytes: 2048},
+		command.Options{
+			Delivery: usecase.NewCommandDelivery(postgres.NewProcessedEventRepository(pool)),
+			Formats:  []string{"ogg"},
+			MaxBytes: 2048,
+		},
 	)
 	return h, &e2eFixture{pool: pool, worker: w}, speech
 }
@@ -300,7 +304,6 @@ func admittedID(t *testing.T, reply botReply) int64 {
 	var id int64
 	_, err := fmt.Sscanf(reply.text, "Встреча #%d принята", &id)
 	require.NoError(t, err)
-	require.Contains(t, reply.text, "Статус: created")
 	return id
 }
 
@@ -315,7 +318,9 @@ func testBotFlow(
 	accept := newInput(t, api, h)
 	fixture.runWorker(t)
 	require.NoError(t, accept(77, 1, "help", true))
-	id := admittedID(t, api.last(t, 77))
+	first := api.last(t, 77)
+	id := admittedID(t, first)
+	require.Contains(t, first.text, "created")
 	select {
 	case <-speech.started:
 	case <-time.After(5 * time.Second):
@@ -323,7 +328,9 @@ func testBotFlow(
 	}
 	fixture.waitStatus(t, id, domain.StatusProcessing)
 	require.NoError(t, accept(77, 1, "help", true))
-	require.Equal(t, id, admittedID(t, api.last(t, 77)))
+	duplicate := api.last(t, 77)
+	require.Equal(t, id, admittedID(t, duplicate))
+	require.Contains(t, duplicate.text, "processing")
 	require.EqualValues(t, 1, api.downloads.Load())
 	require.NoError(t, accept(77, 2, "/start", false))
 	require.Contains(t, api.last(t, 77).text, "Добро пожаловать")
@@ -379,4 +386,25 @@ func TestBotTransports(t *testing.T) {
 	require.NoError(t, pool.QueryRow(t.Context(), `SELECT count(DISTINCT user_id) FROM meetings WHERE id IN ($1,$2)`,
 		telegramID, vkID).Scan(&ownerCount))
 	require.Equal(t, 2, ownerCount)
+}
+
+func TestVKRedeliveryDoesNotReexecute(t *testing.T) {
+	pool := startMigratedPool(t)
+	api := newBotAPI(t)
+	errs := make(chan error, 2)
+	for range 2 {
+		h, _, _ := botFixture(t, pool)
+		accept := vkInput(t, api, h)
+		go func() { errs <- accept(77, 12, "help", false) }()
+	}
+	for range 2 {
+		require.NoError(t, <-errs)
+	}
+	require.Len(t, api.repliesFor(77), 1)
+	h, _, _ := botFixture(t, pool)
+	accept := vkInput(t, api, h)
+	require.NoError(t, accept(77, 12, "help", false))
+	require.Len(t, api.repliesFor(77), 1)
+	require.NoError(t, accept(88, 12, "help", false))
+	require.Len(t, api.repliesFor(88), 1)
 }

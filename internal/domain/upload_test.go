@@ -49,3 +49,62 @@ func TestUploadPolicyCustomFormats(t *testing.T) {
 		t.Fatalf("MaxSizeBytes = %d, want %d", policy.MaxSizeBytes(), maxBytes)
 	}
 }
+
+func TestValidateContentRejectsEmpty(t *testing.T) {
+	for _, format := range []string{"ogg", "mp3", "m4a", "wav", "txt"} {
+		if err := ValidateContent(format, nil); !errors.Is(err, ErrEmptyRecording) {
+			t.Fatalf("ValidateContent(%q, empty) = %v, want ErrEmptyRecording", format, err)
+		}
+	}
+}
+
+func TestValidateContentRejectsSignatureMismatch(t *testing.T) {
+	text := []byte("произвольный текст, а не аудиоконтейнер")
+	cases := []struct {
+		name   string
+		format string
+		head   []byte
+	}{
+		{"text as mp3", "mp3", text},
+		{"text as ogg", "ogg", text},
+		{"text as wav", "wav", text},
+		{"text as m4a", "m4a", text},
+		{"ogg header in mp3", "mp3", []byte("OggS\x00\x02mock")},
+		{"misplaced WAVE", "wav", []byte("RIFFWAVE1234")}, {"misplaced ftyp", "m4a", []byte("ftypM4A ")},
+		{"riff without wave", "wav", []byte("RIFFxxxxAVI data")},
+		{"truncated mp3 frame", "mp3", []byte{0xFF}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateContent(tc.format, tc.head); !errors.Is(err, ErrContentMismatch) {
+				t.Fatalf("ValidateContent(%q, %q) = %v, want ErrContentMismatch",
+					tc.format, tc.head, err)
+			}
+		})
+	}
+}
+
+func TestValidateContentAcceptsFormatSignatures(t *testing.T) {
+	cases := []struct {
+		name   string
+		format string
+		head   []byte
+	}{
+		{"ogg page", "ogg", []byte("OggS\x00\x02rest of stream")},
+		{"mp3 id3 tag", "mp3", []byte("ID3\x04\x00tag data")},
+		{"mp3 frame sync", "mp3", []byte{0xFF, 0xFB, 0x90, 0x00}},
+		{"wav minimum", "wav", []byte("RIFF1234WAVE")},
+		{"m4a minimum", "m4a", []byte("1234ftyp")},
+		{"wav riff", "wav", []byte("RIFF\x24\x00\x00\x00WAVEfmt ")},
+		{"m4a ftyp", "m4a", []byte{0x00, 0x00, 0x00, 0x20, 'f', 't', 'y', 'p', 'M', '4', 'A', ' '}},
+		{"txt any content", "txt", []byte("транскрипция образца")},
+		{"txt single byte", "txt", []byte("x")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateContent(tc.format, tc.head); err != nil {
+				t.Fatalf("ValidateContent(%q, %q) = %v, want nil", tc.format, tc.head, err)
+			}
+		})
+	}
+}

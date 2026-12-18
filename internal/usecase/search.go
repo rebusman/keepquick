@@ -16,8 +16,9 @@ const (
 
 // SearchQuery — исходная строка пользователя с кавычками и лимит выдачи.
 type SearchQuery struct {
-	Query string
-	Limit int
+	Query    string
+	Keywords []string
+	Limit    int
 }
 
 // SearchHit — одна найденная встреча со статусом задачи и фрагментом совпадения.

@@ -3,6 +3,8 @@ package usecase
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"math"
 	"net"
 	"strconv"
@@ -11,14 +13,13 @@ import (
 )
 
 const (
-	httpBadRequest          = 400
-	httpUnauthorized        = 401
-	httpForbidden           = 403
-	httpRequestTimeout      = 408
-	httpContentTooLarge     = 413
-	httpUnsupportedMedia    = 415
-	httpUnprocessableEntity = 422
-	httpTooManyRequests     = 429
+	httpBadRequest      = 400
+	httpUnauthorized    = 401
+	httpForbidden       = 403
+	httpRequestTimeout  = 408
+	httpTooEarly        = 425
+	httpTooManyRequests = 429
+	httpServerError     = 500
 )
 
 // ClassifyHTTPError переводит код ответа провайдера и Retry-After в контракт очереди.
@@ -30,9 +31,10 @@ func ClassifyHTTPError(status int, retryAfter string) error {
 		return ErrProviderTimeout
 	case httpUnauthorized, httpForbidden:
 		return ErrProviderAuth
-	case httpBadRequest, httpContentTooLarge, httpUnsupportedMedia, httpUnprocessableEntity:
-		return ErrUnsupportedInput
 	default:
+		if status >= httpBadRequest && status < httpServerError && status != httpTooEarly {
+			return ErrProviderConfig
+		}
 		return ErrUnavailable
 	}
 }
@@ -41,13 +43,44 @@ func ClassifyHTTPError(status int, retryAfter string) error {
 // таймаут сети — повторяемый timeout, отмена сохраняется для ветки остановки,
 // остальное — невалидный ответ.
 func ClassifyBodyError(err error) error {
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, ErrResponseTooLarge) {
 		return err
 	}
 	if netErr, ok := errors.AsType[net.Error](err); errors.Is(err, context.DeadlineExceeded) || ok && netErr.Timeout() {
 		return ErrProviderTimeout
 	}
 	return ErrInvalidResponse
+}
+
+const DefaultMaxResponseBytes = 8 << 20
+
+var ErrResponseTooLarge = fmt.Errorf("response too large: %w", ErrInvalidResponse)
+
+type limitedReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (l *limitedReader) Read(p []byte) (int, error) {
+	if l.left < 0 {
+		return 0, ErrResponseTooLarge
+	}
+	if int64(len(p)) > l.left {
+		p = p[:l.left+1]
+	}
+	n, err := l.r.Read(p)
+	l.left -= int64(n)
+	if l.left < 0 {
+		return n - 1, ErrResponseTooLarge
+	}
+	return n, err
+}
+
+func LimitResponse(r io.Reader, limit int64) io.Reader {
+	if limit <= 0 {
+		limit = DefaultMaxResponseBytes
+	}
+	return &limitedReader{r: r, left: limit}
 }
 
 func parseRetryAfter(header string) RateLimitError {

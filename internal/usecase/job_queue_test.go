@@ -130,6 +130,18 @@ func TestExtendLeasePassesClaim(t *testing.T) {
 	}
 }
 
+func TestExtendLeaseCommitFailure(t *testing.T) {
+	repo := &queueJobRepo{}
+	q := NewJobQueue(repo, &fakeTxManager{commitErr: ErrCommitUncertain}, domain.RecoveryPolicy{})
+	if err := q.ExtendLease(t.Context(), 7, 42, time.Minute); !errors.Is(err, ErrCommitUncertain) {
+		t.Fatalf("unconfirmed extension returned %v", err)
+	}
+	repo.extendErr = domain.ErrLeaseLost
+	if err := q.ExtendLease(t.Context(), 7, 42, time.Minute); !errors.Is(err, domain.ErrLeaseLost) {
+		t.Fatalf("stale claim returned %v", err)
+	}
+}
+
 func TestRecoverJobsReturnsCountInTx(t *testing.T) {
 	repo := &queueJobRepo{released: Released{Returned: 3}}
 	tx := &fakeTxManager{}

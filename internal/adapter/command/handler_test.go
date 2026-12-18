@@ -162,6 +162,16 @@ func TestAdmission(t *testing.T) {
 	require.Contains(t, call(t, h, "load sample.ogg"), "#42 принята")
 }
 
+func TestRedeliveryReplies(t *testing.T) {
+	fake := &commands{upload: usecase.UploadResult{ID: 42, Status: domain.StatusCompleted}}
+	h := command.New(fake, fake, fake, fake, fake, fake, command.Options{Formats: []string{"ogg"}, MaxBytes: 20})
+	require.Equal(t, "Встреча #42 принята\nСтатус: completed", call(t, h, "load sample.ogg"))
+	fake.uploadErr = domain.ErrEventDeleted
+	result := call(t, h, "load sample.ogg")
+	require.Contains(t, result, "уже была обработана")
+	require.NotContains(t, result, "принята")
+}
+
 func TestAdmissionErrors(t *testing.T) {
 	fake := &commands{}
 	h := command.New(fake, fake, fake, fake, fake, fake, command.Options{Formats: []string{"ogg"}, MaxBytes: 20})
@@ -170,6 +180,7 @@ func TestAdmissionErrors(t *testing.T) {
 		want string
 	}{
 		{domain.ErrUnsupportedFormat, "Поддерживаемые форматы: ogg"}, {domain.ErrFileTooLarge, "Лимит: 20 байт"},
+		{domain.ErrEmptyRecording, "Файл пуст"}, {domain.ErrContentMismatch, "не соответствует формату"},
 		{domain.ErrFileNotFound, "Файл не найден"}, {usecase.ErrCommitUncertain, "Не удалось выполнить команду"},
 	} {
 		fake.uploadErr = test.err
@@ -369,4 +380,44 @@ func TestFindChatReplies(t *testing.T) {
 	require.Contains(t, call(t, h, "chat вопрос"), "Не удалось выполнить команду")
 	fake.searchErr = errors.New("storage down")
 	require.Contains(t, call(t, h, "find релиз"), "Не удалось выполнить команду")
+}
+
+type commandRegistry struct {
+	accepted bool
+	failure  error
+}
+
+func (r *commandRegistry) ClaimCommand(_ context.Context, owner int64, eventID string) (bool, error) {
+	if r.failure != nil {
+		return false, r.failure
+	}
+	if owner != 17 || eventID != "21" || r.accepted {
+		return false, nil
+	}
+	r.accepted = true
+	return true, nil
+}
+
+func TestVKCommandReservation(t *testing.T) {
+	registry := &commandRegistry{failure: errors.New("database unavailable")}
+	fake := &commands{}
+	h := command.New(
+		fake,
+		fake,
+		fake,
+		fake,
+		fake,
+		fake,
+		command.Options{Delivery: usecase.NewCommandDelivery(registry)},
+	)
+	require.Contains(t, call(t, h, "chat question"), "Не удалось выполнить команду")
+	require.Empty(t, fake.chatQuestion)
+	registry.failure = nil
+	call(t, h, "chat question")
+	require.Equal(t, "question", fake.chatQuestion)
+	fake.chatQuestion = ""
+	require.Empty(t, call(t, h, "chat question"))
+	require.Empty(t, fake.chatQuestion)
+	call(t, h, "load sample.ogg")
+	require.Equal(t, "sample.ogg", fake.sample)
 }

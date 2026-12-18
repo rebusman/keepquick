@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,7 +84,7 @@ func TestProviderErrorContract(t *testing.T) {
 		{http.StatusRequestTimeout, "", usecase.ErrProviderTimeout},
 		{http.StatusGatewayTimeout, "", usecase.ErrUnavailable},
 		{http.StatusUnauthorized, "", usecase.ErrProviderAuth},
-		{http.StatusUnprocessableEntity, "", usecase.ErrUnsupportedInput},
+		{http.StatusUnprocessableEntity, "", usecase.ErrProviderConfig},
 		{http.StatusBadGateway, "", usecase.ErrUnavailable},
 		{http.StatusOK, "broken JSON", usecase.ErrInvalidResponse},
 	}
@@ -214,4 +215,41 @@ func TestAnswerDeadlineAndInvalidBody(t *testing.T) {
 	client = openai.New(server.Client(), server.URL, "test-key", "selected-model")
 	_, err = client.Answer(t.Context(), "вопрос", []usecase.ContextDoc{{MeetingID: 1, Text: "материал"}})
 	require.ErrorIs(t, err, usecase.ErrInvalidResponse)
+}
+
+func TestOversizedResponseRejected(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]string{"content": strings.Repeat("я", 4096)}}},
+		})
+	}))
+	defer server.Close()
+	client := openai.New(server.Client(), server.URL, "key", "model").WithMaxResponseBytes(1024)
+	_, err := client.Answer(t.Context(), "вопрос", []usecase.ContextDoc{{MeetingID: 1, Text: "текст"}})
+	require.ErrorIs(t, err, usecase.ErrInvalidResponse)
+	require.ErrorIs(t, err, usecase.ErrResponseTooLarge)
+}
+
+func TestNotFoundIsConfigurationError(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	defer server.Close()
+	client := openai.New(server.Client(), server.URL, "key", "model")
+	_, err := client.Answer(t.Context(), "вопрос", nil)
+	require.ErrorIs(t, err, usecase.ErrProviderConfig)
+}
+
+func TestLLMResponseTooLarge(t *testing.T) {
+	const body = `{"choices":[{"message":{"content":"yes"}}]}`
+	for _, suffix := range []string{"", "   "} {
+		server := httptest.NewServer(
+			http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body + suffix)) }),
+		)
+		t.Cleanup(server.Close)
+		client := openai.New(server.Client(), server.URL, "key", "model")
+		limit := int64(len(body + suffix))
+		_, err := client.WithMaxResponseBytes(limit).Answer(t.Context(), "question", nil)
+		require.NoError(t, err)
+		_, err = client.WithMaxResponseBytes(limit-1).Answer(t.Context(), "question", nil)
+		require.ErrorIs(t, err, usecase.ErrResponseTooLarge)
+	}
 }

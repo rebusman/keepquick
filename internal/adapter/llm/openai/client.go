@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -47,6 +48,12 @@ type summaryBody struct {
 type Client struct {
 	http                 *http.Client
 	endpoint, key, model string
+	maxBody              int64
+}
+
+func (c *Client) WithMaxResponseBytes(limit int64) *Client {
+	c.maxBody = limit
+	return c
 }
 
 // New принимает базовый URL API и HTTP-клиент с настроенным таймаутом.
@@ -55,7 +62,7 @@ func New(client *http.Client, baseURL, key, model string) *Client {
 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Client{
 		http: &httpClient, endpoint: strings.TrimRight(baseURL, "/") + "/chat/completions",
-		key: key, model: model,
+		key: key, model: model, maxBody: usecase.DefaultMaxResponseBytes,
 	}
 }
 
@@ -134,13 +141,21 @@ func (c *Client) complete(ctx context.Context, input request) (string, string, e
 		providerErr := usecase.ClassifyHTTPError(resp.StatusCode, resp.Header.Get("Retry-After"))
 		return "", "", fmt.Errorf("llm: HTTP %d: %w", resp.StatusCode, providerErr)
 	}
+	return c.decodeResponse(resp.Body)
+}
+
+func (c *Client) decodeResponse(body io.Reader) (string, string, error) {
 	var result struct {
 		Model   string `json:"model"`
 		Choices []struct {
 			Message message `json:"message"`
 		} `json:"choices"`
 	}
-	if err = json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	raw, err := io.ReadAll(usecase.LimitResponse(body, c.maxBody))
+	if err == nil {
+		err = json.Unmarshal(raw, &result)
+	}
+	if err != nil {
 		return "", "", fmt.Errorf("llm: response body: %w", usecase.ClassifyBodyError(err))
 	}
 	if len(result.Choices) == 0 {

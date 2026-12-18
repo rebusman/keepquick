@@ -23,6 +23,12 @@ func (r *MeetingReader) Search(
 	owner int64,
 	q usecase.SearchQuery,
 ) ([]usecase.SearchHit, error) {
+	if len(q.Keywords) > 0 {
+		keywordCtx, cancel := context.WithTimeout(ctx, r.timeout)
+		defer cancel()
+		q.Query = strings.Join(q.Keywords, " or ")
+		return r.searchFullText(keywordCtx, owner, q)
+	}
 	if strings.TrimSpace(q.Query) == "" {
 		return nil, nil
 	}

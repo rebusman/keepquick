@@ -46,11 +46,21 @@ func usage(syntax string) Response {
 
 func (h *Handler) admission(req Request, result usecase.UploadResult, err error) Response {
 	switch {
+	case errors.Is(err, domain.ErrEventDeleted):
+		return plain(fmt.Sprintf("Запись уже была обработана, встреча #%d удалена", result.ID))
 	case result.ID > 0:
 		if err != nil {
 			h.failure(req, "duplicate cleanup")
 		}
-		return plain(fmt.Sprintf("Встреча #%d принята\nСтатус: created", result.ID))
+		status := result.Status
+		if status == "" {
+			status = domain.StatusCreated
+		}
+		return plain(fmt.Sprintf("Встреча #%d принята\nСтатус: %s", result.ID, status))
+	case errors.Is(err, domain.ErrEmptyRecording):
+		return plain("Файл пуст. Отправьте непустую запись.")
+	case errors.Is(err, domain.ErrContentMismatch):
+		return plain("Содержимое файла не соответствует формату. Проверьте запись и её расширение.")
 	case errors.Is(err, domain.ErrUnsupportedFormat):
 		return plain("Формат не поддерживается. Поддерживаемые форматы: " + strings.Join(h.opts.Formats, ", "))
 	case errors.Is(err, domain.ErrFileTooLarge):

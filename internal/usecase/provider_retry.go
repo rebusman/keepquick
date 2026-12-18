@@ -87,7 +87,7 @@ func ProviderErrorCode(err error) (string, bool) {
 		return "unsupported_format", false
 	case errors.Is(err, domain.ErrTranscriptTooLong):
 		return domain.TranscriptTooLongCode, false
-	case errors.Is(err, ErrProviderAuth):
+	case errors.Is(err, ErrProviderAuth), errors.Is(err, ErrProviderConfig):
 		return "provider_misconfigured", false
 	case errors.Is(err, ErrProviderTimeout), errors.Is(err, context.DeadlineExceeded):
 		return "timeout", true

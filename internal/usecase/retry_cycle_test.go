@@ -17,6 +17,7 @@ func TestRetryCycleAfterExhaustedBudget(t *testing.T) {
 		wantDelay   time.Duration
 	}{
 		{"лимит 1 исчерпан первой ошибкой", 1, ErrUnavailable, domain.StatusFailed, 0},
+		{"ошибка конфигурации без повтора", 3, ErrProviderConfig, domain.StatusFailed, 0},
 		{"лимит больше 1 ждёт повтор", 3, ErrUnavailable, domain.StatusCreated, 10 * time.Second},
 		{"Retry-After важнее начального backoff", 3, RateLimitError{Delay: 40 * time.Second}, domain.StatusCreated, 40 * time.Second},
 	} {

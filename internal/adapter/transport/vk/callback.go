@@ -30,9 +30,10 @@ const (
 
 // Options содержит настройки VK-транспорта.
 type Options struct {
+	MaxResponseBytes                     int64
 	Token, Secret, Confirmation, BaseURL string
 	Client, Downloads                    *http.Client
-	CommandTimeout                       time.Duration
+	CommandTimeout, SendTimeout          time.Duration
 	Logger                               *slog.Logger
 }
 
@@ -46,6 +47,9 @@ type Bot struct {
 func New(handler transport.Handler, opts Options) *Bot {
 	if opts.BaseURL == "" {
 		opts.BaseURL = apiURL
+	}
+	if opts.SendTimeout <= 0 {
+		opts.SendTimeout = opts.CommandTimeout
 	}
 	return &Bot{handler: handler, opts: opts}
 }
@@ -137,17 +141,21 @@ func (b *Bot) handleMessage(ctx context.Context, e event) int {
 		}
 		return http.StatusOK
 	}
-	if err := b.handle(ctx, e); err != nil {
-		if b.opts.Logger != nil {
-			b.opts.Logger.WarnContext(ctx, "VK callback failed", "event_id", e.ID, "error_code", "transport_failed")
-		}
-		return http.StatusBadGateway
+	if err := b.handle(ctx, e); err != nil && b.opts.Logger != nil {
+		b.opts.Logger.WarnContext(
+			ctx,
+			"VK reply delivery failed",
+			"event_id",
+			e.ID,
+			"error_code",
+			"transport_failed",
+		)
 	}
 	return http.StatusOK
 }
 
 func (b *Bot) handle(ctx context.Context, e event) error {
-	ctx, cancel := context.WithTimeout(ctx, b.opts.CommandTimeout)
+	commandCtx, cancel := context.WithTimeout(ctx, b.opts.CommandTimeout)
 	defer cancel()
 
 	msg := e.Object.Message
@@ -156,11 +164,16 @@ func (b *Bot) handle(ctx context.Context, e event) error {
 	if file != nil && file.Voice && b.opts.Logger != nil {
 		b.opts.Logger.DebugContext(ctx, "VK voice attachment selected", "event_id", e.ID)
 	}
-	response := b.handler.Handle(ctx, command.Request{
+	response := b.handler.Handle(commandCtx, command.Request{
 		Platform: domain.PlatformVK, ExternalID: from, Text: msg.Text, TextLimit: textLimit,
 		SourceEventID: e.ID, Attachment: file,
 	})
-	return b.send(ctx, from, response)
+	if len(response.Parts) == 0 && response.File == nil {
+		return nil
+	}
+	sendCtx, sendCancel := context.WithTimeout(ctx, b.opts.SendTimeout)
+	defer sendCancel()
+	return b.send(sendCtx, from, response)
 }
 
 func (b *Bot) firstAttachment(attachments []attachment) *command.Attachment {

@@ -34,16 +34,16 @@ func TestMigrateUpPrintsVersion(t *testing.T) {
 	var out bytes.Buffer
 
 	require.NoError(t, runMigrate(t.Context(), logger, []string{"up"}, lookup, &out))
-	require.Contains(t, out.String(), "schema version 3")
+	require.Contains(t, out.String(), "schema version 5")
 	out.Reset()
 	require.NoError(t, runMigrate(t.Context(), logger, []string{"up"}, lookup, &out))
-	require.Contains(t, out.String(), "schema version 3")
+	require.Contains(t, out.String(), "schema version 5")
 	out.Reset()
 	require.NoError(t, runMigrate(t.Context(), logger, []string{"status"}, lookup, &out))
-	require.Equal(t, "1 applied\n2 applied\n3 applied\n", out.String())
+	require.Equal(t, "1 applied\n2 applied\n3 applied\n4 applied\n5 applied\n", out.String())
 	out.Reset()
 	require.NoError(t, runMigrate(t.Context(), logger, []string{"down"}, lookup, &out))
-	require.Contains(t, out.String(), "schema version 2")
+	require.Contains(t, out.String(), "schema version 4")
 }
 
 func TestRunMigrateOnStart(t *testing.T) {
@@ -79,7 +79,7 @@ func TestRunMigrateOnStart(t *testing.T) {
 		var version int64
 		require.NoError(t, db.QueryRowContext(t.Context(),
 			`SELECT max(version_id) FROM goose_db_version`).Scan(&version))
-		require.Equal(t, int64(3), version)
+		require.Equal(t, int64(5), version)
 
 		before := logs.String()
 		cancel()

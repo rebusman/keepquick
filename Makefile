@@ -1,22 +1,17 @@
-.PHONY: lint test-race test-db test-e2e test-integration test-composition vuln build migrate-up migrate-down migrate-status compose-up compose-down
+.PHONY: lint test-race test-db test-e2e test-integration vuln build migrate-up migrate-down migrate-status compose-up compose-down
 
+# Тестовые наборы: обычные тесты — test-race, интеграционные тесты PostgreSQL — test-db,
+# сквозные — test-e2e, оба набора вместе — test-integration.
 TEST_DB_PKGS := ./internal/adapter/postgres ./internal/infra/migrate
 TEST_DB_CMD_PKG := ./cmd/keepquick
 TEST_DB_CMD_RUN := ^(TestMigrateUpPrintsVersion|TestRunMigrateOnStart)$
 TEST_E2E_PKGS := ./internal/e2e
-
-# Печать переменной средствами Make: $(info) не вызывает shell, поэтому работает
-# и в нативном Make для Windows, где echo искажает | и $ в значениях.
-print-%:
-	$(info $($*))
 
 lint:
 	go tool -modfile=tools/golangci-lint.mod golangci-lint run
 
 vuln:
 	go tool -modfile=tools/govulncheck.mod govulncheck ./...
-
-
 
 test-race:
 	go test -race ./...
@@ -41,7 +36,7 @@ endif
 build:
 	go build -o $(BIN) ./cmd/keepquick
 
-# migrate-* требуют DATABASE_URL в окружении; migrate-down откатывает одну версию.
+# Цели migrate-* требуют DATABASE_URL в окружении; migrate-down откатывает одну версию.
 migrate-up:
 	go run ./cmd/keepquick migrate up
 
@@ -56,4 +51,3 @@ compose-up:
 
 compose-down:
 	docker compose -f deploy/docker-compose.yml down
-

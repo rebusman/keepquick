@@ -45,13 +45,13 @@ func (n *Notifier) Notify(ctx context.Context, to domain.User, event usecase.Not
 		return
 	}
 	if n.logger != nil {
-		n.logger.DebugContext(ctx, "[FIX:R2] notification delivery",
+		n.logger.DebugContext(ctx, "notification delivery",
 			"component", "notifier", "meeting_id", event.MeetingID,
 			"platform", string(to.Platform), "event", string(event.Kind))
 	}
 	if err := sender.Send(ctx, to.ExternalID, response); err != nil {
 		if n.logger != nil {
-			n.logger.WarnContext(ctx, "notification send failed", "fix", "[FIX:R2]",
+			n.logger.WarnContext(ctx, "notification send failed",
 				"component", "notifier", "user_id", to.ID, "meeting_id", event.MeetingID,
 				"platform", string(to.Platform), "event", string(event.Kind),
 				"error_code", "notify_send_failed")
@@ -59,7 +59,7 @@ func (n *Notifier) Notify(ctx context.Context, to domain.User, event usecase.Not
 		return
 	}
 	if n.logger != nil {
-		n.logger.InfoContext(ctx, "notification sent", "fix", "[FIX:R2]",
+		n.logger.InfoContext(ctx, "notification sent",
 			"component", "notifier", "user_id", to.ID, "meeting_id", event.MeetingID,
 			"platform", string(to.Platform), "event", string(event.Kind))
 	}

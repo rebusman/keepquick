@@ -260,3 +260,63 @@ func TestSearchPerformance(t *testing.T) {
 	}
 	require.NoError(t, rows.Err())
 }
+
+func TestChatShortKeyword(t *testing.T) {
+	pool, reads, owner, _ := searchFixture(t)
+	id := searchMeeting(t, pool, owner, "Переход на Go запланирован на пятницу", "")
+	llm := &capturedChatMaterials{}
+	chat := usecase.NewChatUseCase(reads, reads, llm, postgres.NewChatRepository(pool, time.Second),
+		12000, time.Second)
+	answer, err := chat.AskQuestion(t.Context(), owner, 0, "Когда обновим Go?")
+	require.NoError(t, err)
+	require.Equal(t, []int64{id}, answer.Sources)
+	require.NotEmpty(t, llm.docs)
+}
+
+func TestSearchEmptyKeywordsKeepsFindBehavior(t *testing.T) {
+	pool, reads, alice, _ := searchFixture(t)
+	id := searchMeeting(t, pool, alice, "", "Релиз запланирован на пятницу")
+
+	for name, keywords := range map[string][]string{"nil": nil, "empty": {}} {
+		t.Run(name, func(t *testing.T) {
+			hits, err := reads.Search(t.Context(), alice, usecase.SearchQuery{
+				Query: "ятниц", Keywords: keywords, Limit: 10,
+			})
+			require.NoError(t, err)
+			hit, ok := hitByID(hits, id)
+			require.True(t, ok, "без Keywords запрос идёт по прежним правилам find, включая буквальное совпадение")
+			require.Contains(t, hit.Snippet, usecase.MarkStart+"ятниц"+usecase.MarkStop)
+
+			hits, err = reads.Search(t.Context(), alice, usecase.SearchQuery{
+				Query: "релиз пятницу", Keywords: keywords, Limit: 10,
+			})
+			require.NoError(t, err)
+			_, ok = hitByID(hits, id)
+			require.True(t, ok)
+
+			hits, err = reads.Search(t.Context(), alice, usecase.SearchQuery{
+				Query: "релиз отпуск", Keywords: keywords, Limit: 10,
+			})
+			require.NoError(t, err)
+			require.Empty(t, hits, "find сохраняет семантику «И»")
+		})
+	}
+}
+
+func TestSearchKeywordsAny(t *testing.T) {
+	pool, reads, alice, _ := searchFixture(t)
+	ctx := t.Context()
+	id := searchMeeting(t, pool, alice, "Релиз запланирован на пятницу", "")
+
+	hits, err := reads.Search(ctx, alice, usecase.SearchQuery{
+		Query: "Когда состоится релиз?", Keywords: []string{"состоится", "релиз"}, Limit: 10,
+	})
+	require.NoError(t, err)
+	_, ok := hitByID(hits, id)
+	require.True(t, ok, "любое из слов должно находить встречу")
+
+	hits, err = reads.Search(ctx, alice, usecase.SearchQuery{Query: "Когда состоится релиз?", Limit: 10})
+	require.NoError(t, err)
+	_, ok = hitByID(hits, id)
+	require.False(t, ok, "find сохраняет семантику «И»")
+}

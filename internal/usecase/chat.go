@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"keepquick/internal/domain"
@@ -38,6 +40,15 @@ type ChatUseCase struct {
 	history ChatRepository
 	budget  int
 	timeout time.Duration
+	logger  *slog.Logger
+}
+
+type ChatOption func(*ChatUseCase)
+
+func WithChatLogger(logger *slog.Logger) ChatOption {
+	return func(c *ChatUseCase) {
+		c.logger = logger
+	}
 }
 
 // NewChatUseCase собирает сценарий с бюджетом контекста в символах и таймаутом вызова ответа.
@@ -48,10 +59,15 @@ func NewChatUseCase(
 	history ChatRepository,
 	budget int,
 	timeout time.Duration,
+	options ...ChatOption,
 ) *ChatUseCase {
-	return &ChatUseCase{
+	c := &ChatUseCase{
 		search: search, content: content, llm: llm, history: history, budget: budget, timeout: timeout,
 	}
+	for _, option := range options {
+		option(c)
+	}
+	return c
 }
 
 // AskQuestion отвечает по материалам владельца: meetingID == 0 — вопрос по архиву, иначе — по
@@ -99,7 +115,16 @@ func (c *ChatUseCase) collectDocs(
 		}
 		return meetingDocs(meetingID, content), nil
 	}
-	hits, err := c.search.Search(ctx, owner, SearchQuery{Query: question, Limit: maxChatMeetings})
+	keywords := questionKeywords(question)
+	if len(keywords) == 0 {
+		if c.logger != nil {
+			c.logger.DebugContext(ctx, "question has no keywords, search skipped", "user_id", owner)
+		}
+		return nil, nil
+	}
+	hits, err := c.search.Search(ctx, owner, SearchQuery{
+		Query: question, Keywords: keywords, Limit: maxChatMeetings,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("search chat materials: %w", err)
 	}
@@ -125,6 +150,13 @@ func meetingDocs(id int64, content MeetingContent) []chatMaterial {
 			meetingID: id,
 			heading:   fmt.Sprintf("Встреча #%d. Выжимка: %s\n", id, content.Summary.Title),
 			text:      content.Summary.Text,
+		})
+	}
+	if lists := summaryLists(content.Summary); lists != "" {
+		docs = append(docs, chatMaterial{
+			meetingID: id,
+			heading:   fmt.Sprintf("Встреча #%d. Итоги: ", id),
+			text:      lists,
 		})
 	}
 	if content.Transcript == nil || *content.Transcript == "" {
@@ -192,4 +224,48 @@ func sourcesOf(docs []ContextDoc) []int64 {
 		}
 	}
 	return sources
+}
+
+func isChatStopWord(word string) bool {
+	switch word {
+	case "и", "в", "с", "о", "к", "а", "у", "я", "на", "за", "по", "из", "до", "от", "об", "со", "во", "не", "ли", "же",
+		"мы", "вы", "он", "их", "то", "да", "но", "or", "of", "in", "to", "an", "and",
+		"что", "как", "когда", "где", "кто", "какой", "какая", "какие", "какое", "это", "для", "или", "при", "над",
+		"про", "чем", "его", "ему", "они", "она", "оно", "там", "тут", "был", "была", "были", "было", "будет",
+		"есть", "ещё", "еще", "the":
+		return true
+	}
+	return false
+}
+
+func questionKeywords(question string) []string {
+	var keywords []string
+	seen := make(map[string]bool)
+	words := strings.FieldsFunc(strings.ToLower(question), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	for _, word := range words {
+		if isChatStopWord(word) || seen[word] {
+			continue
+		}
+		seen[word] = true
+		keywords = append(keywords, word)
+	}
+	return keywords
+}
+
+func summaryLists(s *domain.Summary) string {
+	if s == nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, section := range []struct {
+		label string
+		items []string
+	}{{"Ключевые пункты", s.KeyPoints}, {"Решения", s.Decisions}, {"Задачи", s.ActionItems}} {
+		if len(section.items) > 0 {
+			b.WriteString(section.label + ": " + strings.Join(section.items, "; ") + "\n")
+		}
+	}
+	return b.String()
 }

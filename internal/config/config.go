@@ -14,6 +14,7 @@ import (
 const (
 	bytesPerMB         = 1024 * 1024
 	defaultMaxFileSize = 20
+	defaultResponseMB  = 8
 	defaultFormats     = "ogg,mp3,m4a,wav"
 	speechKitFormats   = "ogg,mp3,wav"
 	defaultFileStore   = "./data/files"
@@ -31,10 +32,14 @@ const (
 	defaultFileCleanupRetryInterval = 30 * time.Second
 	defaultFileCleanupTimeout       = 5 * time.Second
 	defaultFileCleanupLease         = 15 * time.Second
+	defaultProcessedEventTTL        = 7 * 24 * time.Hour
+	defaultProcessedEventPurge      = time.Hour
+	defaultOrphanSweepInterval      = time.Hour
+	defaultOrphanMinAge             = 24 * time.Hour
 	defaultMockDelay                = 3 * time.Second
 	defaultSpeechTimeout            = 5 * time.Minute
 	defaultLLMSummaryTimeout        = 2 * time.Minute
-	defaultLLMChatTimeout           = time.Minute
+	defaultLLMChatTimeout           = 30 * time.Second
 	defaultLLMContextChars          = 12000
 	defaultLLMChunkChars            = 12000
 	defaultLLMMaxCalls              = 16
@@ -45,6 +50,7 @@ const (
 
 // Config — параметры приёма записи, выбора провайдеров и фоновой обработки.
 type Config struct {
+	MaxResponseBytes   int64
 	OpsAddr            string
 	QueueStatsInterval time.Duration
 	LogLevel           string
@@ -66,14 +72,19 @@ type Config struct {
 	FileCleanupRetryInterval time.Duration
 	FileCleanupTimeout       time.Duration
 	FileCleanupLease         time.Duration
-	MockDelay                time.Duration
-	SpeechTimeout            time.Duration
-	LLMSummaryTimeout        time.Duration
-	LLMChatTimeout           time.Duration
-	LLMContextChars          int
-	LLMChunkChars            int
-	LLMMaxCalls              int
-	SearchLimit              int
+
+	ProcessedEventTTL           time.Duration
+	ProcessedEventPurgeInterval time.Duration
+	OrphanFileSweepInterval     time.Duration
+	OrphanFileMinAge            time.Duration
+	MockDelay                   time.Duration
+	SpeechTimeout               time.Duration
+	LLMSummaryTimeout           time.Duration
+	LLMChatTimeout              time.Duration
+	LLMContextChars             int
+	LLMChunkChars               int
+	LLMMaxCalls                 int
+	SearchLimit                 int
 }
 
 // Load читает конфигурацию из переменных окружения и проверяет её.
@@ -101,73 +112,27 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		FileCleanupRetryInterval: defaultFileCleanupRetryInterval,
 		FileCleanupTimeout:       defaultFileCleanupTimeout,
 		FileCleanupLease:         defaultFileCleanupLease,
-		MockDelay:                defaultMockDelay,
-		SpeechTimeout:            defaultSpeechTimeout,
-		LLMSummaryTimeout:        defaultLLMSummaryTimeout,
-		LLMChatTimeout:           defaultLLMChatTimeout,
-		LLMContextChars:          defaultLLMContextChars,
-		LLMChunkChars:            defaultLLMChunkChars,
-		LLMMaxCalls:              defaultLLMMaxCalls,
-		SearchLimit:              defaultSearchLimit,
+
+		ProcessedEventTTL:           defaultProcessedEventTTL,
+		ProcessedEventPurgeInterval: defaultProcessedEventPurge,
+		OrphanFileSweepInterval:     defaultOrphanSweepInterval,
+		OrphanFileMinAge:            defaultOrphanMinAge,
+		MockDelay:                   defaultMockDelay,
+		SpeechTimeout:               defaultSpeechTimeout,
+		LLMSummaryTimeout:           defaultLLMSummaryTimeout,
+		LLMChatTimeout:              defaultLLMChatTimeout,
+		LLMContextChars:             defaultLLMContextChars,
+		LLMChunkChars:               defaultLLMChunkChars,
+		LLMMaxCalls:                 defaultLLMMaxCalls,
+		SearchLimit:                 defaultSearchLimit,
+		MaxResponseBytes:            defaultResponseMB * bytesPerMB,
 	}
-	if err := loadDiagnostics(&c, lookup); err != nil {
-		return Config{}, err
-	}
-	if v, ok := lookup("MAX_FILE_SIZE_MB"); ok {
-		mb, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || mb <= 0 || mb > math.MaxInt64/bytesPerMB {
-			return Config{}, invalid(
-				"MAX_FILE_SIZE_MB",
-				fmt.Sprintf("config: MAX_FILE_SIZE_MB must be a positive integer, got %q", v),
-			)
-		}
-		c.MaxFileSizeBytes = mb * bytesPerMB
-	}
-	loadLocations(&c, lookup)
-	if v, ok := lookup("SPEECH_PROVIDER"); ok {
-		c.SpeechProvider = v
-	}
-	c.UploadFormats = uploadFormats(c.SpeechProvider, lookup)
-	if v, ok := lookup("LLM_PROVIDER"); ok {
-		c.LLMProvider = v
-	}
-	if v, ok := lookup("WORKER_COUNT"); ok {
-		n, err := strconv.Atoi(v)
-		if err != nil {
-			return Config{}, invalid("WORKER_COUNT", fmt.Sprintf("config: WORKER_COUNT must be an integer, got %q", v))
-		}
-		c.WorkerCount = n
-	}
-	for _, d := range []struct {
-		key string
-		dst *time.Duration
-	}{
-		{"WORKER_POLL_INTERVAL", &c.WorkerPollInterval},
-		{"WORKER_LEASE", &c.WorkerLease},
-		{"RECOVERY_INTERVAL", &c.RecoveryInterval},
-		{"NOTIFY_TIMEOUT", &c.NotifyTimeout},
-		{"FILE_CLEANUP_POLL_INTERVAL", &c.FileCleanupPollInterval},
-		{"FILE_CLEANUP_RETRY_INTERVAL", &c.FileCleanupRetryInterval},
-		{"FILE_CLEANUP_TIMEOUT", &c.FileCleanupTimeout},
-		{"FILE_CLEANUP_LEASE", &c.FileCleanupLease},
-		{"MOCK_DELAY", &c.MockDelay},
-		{"SPEECH_TIMEOUT", &c.SpeechTimeout},
-		{"LLM_SUMMARY_TIMEOUT", &c.LLMSummaryTimeout},
-		{"LLM_CHAT_TIMEOUT", &c.LLMChatTimeout},
+	for _, load := range []func(*Config, func(string) (string, bool)) error{
+		loadDiagnostics, loadByteLimits, loadProvidersAndWorkers, loadDurations, loadSearchLimits, loadRecoveryLimit,
 	} {
-		if v, ok := lookup(d.key); ok {
-			parsed, err := time.ParseDuration(v)
-			if err != nil {
-				return Config{}, invalid(d.key, fmt.Sprintf("config: %s must be a duration, got %q", d.key, v))
-			}
-			*d.dst = parsed
+		if err := load(&c, lookup); err != nil {
+			return Config{}, err
 		}
-	}
-	if err := loadSearchLimits(&c, lookup); err != nil {
-		return Config{}, err
-	}
-	if err := loadRecoveryLimit(&c, lookup); err != nil {
-		return Config{}, err
 	}
 	if err := c.Validate(); err != nil {
 		return Config{}, err
@@ -222,50 +187,12 @@ func loadSearchLimits(c *Config, lookup func(string) (string, bool)) error {
 // Validate отклоняет неверные параметры с именем параметра; txt и каталог образцов
 // допустимы только в тестовом режиме.
 func (c Config) Validate() error {
-	if c.MaxFileSizeBytes <= 0 {
-		return invalid("MAX_FILE_SIZE_MB", "config: MAX_FILE_SIZE_MB must be positive")
-	}
-	if len(c.UploadFormats) == 0 {
-		return invalid("UPLOAD_FORMATS", "config: UPLOAD_FORMATS must not be empty")
-	}
-	if c.FileStoreDir == "" {
-		return invalid("FILESTORE_LOCAL_DIR", "config: FILESTORE_LOCAL_DIR must not be empty")
-	}
-	if !slices.Contains([]string{providerMock, providerYandex, providerOpenAI}, c.SpeechProvider) {
-		return invalid("SPEECH_PROVIDER", fmt.Sprintf("config: unknown SPEECH_PROVIDER %q", c.SpeechProvider))
-	}
-	if c.SpeechProvider == providerYandex && !validSpeechKitFormats(c.UploadFormats) {
-		return invalid("UPLOAD_FORMATS", "config: UPLOAD_FORMATS for yandex must contain only ogg, mp3, or wav")
-	}
-	if !slices.Contains([]string{providerMock, providerOpenAI}, c.LLMProvider) {
-		return invalid("LLM_PROVIDER", fmt.Sprintf("config: unknown LLM_PROVIDER %q", c.LLMProvider))
-	}
-	if err := c.validateWorker(); err != nil {
-		return err
-	}
-	if err := c.validateFileCleanup(); err != nil {
-		return err
-	}
-	if c.MockDelay < 0 {
-		return invalid("MOCK_DELAY", "config: MOCK_DELAY must not be negative")
-	}
-	if c.SpeechTimeout <= 0 {
-		return invalid("SPEECH_TIMEOUT", "config: SPEECH_TIMEOUT must be positive")
-	}
-	if c.LLMSummaryTimeout <= 0 {
-		return invalid("LLM_SUMMARY_TIMEOUT", "config: LLM_SUMMARY_TIMEOUT must be positive")
-	}
-	if c.LLMChatTimeout <= 0 {
-		return invalid("LLM_CHAT_TIMEOUT", "config: LLM_CHAT_TIMEOUT must be positive")
-	}
-	if c.LLMContextChars < 1 {
-		return invalid("LLM_CONTEXT_CHARS", "config: LLM_CONTEXT_CHARS must be positive")
-	}
-	if c.SearchLimit < 1 {
-		return invalid("SEARCH_LIMIT", "config: SEARCH_LIMIT must be positive")
-	}
-	if err := c.validateSummary(); err != nil {
-		return err
+	for _, check := range []func() error{
+		c.validateInputs, c.validateWorker, c.validateFileCleanup, c.validateProcessedEvents, c.validateOrphanSweep, c.validateProcessing, c.validateSummary,
+	} {
+		if err := check(); err != nil {
+			return err
+		}
 	}
 	if c.testMode() {
 		return nil
@@ -275,6 +202,36 @@ func (c Config) Validate() error {
 	}
 	if c.TestDataDir != "" {
 		return invalid("TESTDATA_DIR", "config: TESTDATA_DIR may be set only in test mode")
+	}
+	return nil
+}
+
+func (c Config) validateProcessedEvents() error {
+	if c.ProcessedEventTTL <= 0 {
+		return invalid("PROCESSED_EVENT_TTL", "config: PROCESSED_EVENT_TTL must be positive")
+	}
+	if c.ProcessedEventPurgeInterval <= 0 {
+		return invalid("PROCESSED_EVENT_PURGE_INTERVAL", "config: PROCESSED_EVENT_PURGE_INTERVAL must be positive")
+	}
+	return nil
+}
+
+func (c Config) validateOrphanSweep() error {
+	if c.OrphanFileSweepInterval <= 0 {
+		return invalid("ORPHAN_FILE_SWEEP_INTERVAL", "config: ORPHAN_FILE_SWEEP_INTERVAL must be positive")
+	}
+	if c.OrphanFileMinAge <= 0 {
+		return invalid("ORPHAN_FILE_MIN_AGE", "config: ORPHAN_FILE_MIN_AGE must be positive")
+	}
+	return nil
+}
+
+func (c Config) ValidateOrphanSweep(b Bots) error {
+	if c.OrphanFileMinAge < b.DownloadTimeout+b.CommandTimeout {
+		return invalid(
+			"ORPHAN_FILE_MIN_AGE",
+			"config: ORPHAN_FILE_MIN_AGE must be at least DOWNLOAD_TIMEOUT + COMMAND_TIMEOUT",
+		)
 	}
 	return nil
 }
@@ -366,4 +323,121 @@ func splitFormats(s string) []string {
 		}
 	}
 	return out
+}
+
+func loadByteLimits(c *Config, lookup func(string) (string, bool)) error {
+	if v, ok := lookup("MAX_RESPONSE_BYTES"); ok {
+		limit, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || limit <= 0 || limit == math.MaxInt64 {
+			return invalid("MAX_RESPONSE_BYTES", "config: MAX_RESPONSE_BYTES must allow a one-byte overflow check")
+		}
+		c.MaxResponseBytes = limit
+	}
+	if v, ok := lookup("MAX_FILE_SIZE_MB"); ok {
+		mb, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || mb <= 0 || mb > math.MaxInt64/bytesPerMB {
+			return invalid(
+				"MAX_FILE_SIZE_MB",
+				fmt.Sprintf("config: MAX_FILE_SIZE_MB must be a positive integer, got %q", v),
+			)
+		}
+		c.MaxFileSizeBytes = mb * bytesPerMB
+	}
+	return nil
+}
+
+func loadDurations(c *Config, lookup func(string) (string, bool)) error {
+	for _, d := range []struct {
+		key string
+		dst *time.Duration
+	}{
+		{"WORKER_POLL_INTERVAL", &c.WorkerPollInterval},
+		{"WORKER_LEASE", &c.WorkerLease},
+		{"RECOVERY_INTERVAL", &c.RecoveryInterval},
+		{"NOTIFY_TIMEOUT", &c.NotifyTimeout},
+		{"FILE_CLEANUP_POLL_INTERVAL", &c.FileCleanupPollInterval},
+		{"FILE_CLEANUP_RETRY_INTERVAL", &c.FileCleanupRetryInterval},
+		{"FILE_CLEANUP_TIMEOUT", &c.FileCleanupTimeout},
+		{"FILE_CLEANUP_LEASE", &c.FileCleanupLease},
+		{"PROCESSED_EVENT_TTL", &c.ProcessedEventTTL},
+		{"PROCESSED_EVENT_PURGE_INTERVAL", &c.ProcessedEventPurgeInterval},
+		{"ORPHAN_FILE_SWEEP_INTERVAL", &c.OrphanFileSweepInterval},
+		{"ORPHAN_FILE_MIN_AGE", &c.OrphanFileMinAge},
+		{"MOCK_DELAY", &c.MockDelay},
+		{"SPEECH_TIMEOUT", &c.SpeechTimeout},
+		{"LLM_SUMMARY_TIMEOUT", &c.LLMSummaryTimeout},
+		{"LLM_CHAT_TIMEOUT", &c.LLMChatTimeout},
+	} {
+		if v, ok := lookup(d.key); ok {
+			parsed, err := time.ParseDuration(v)
+			if err != nil {
+				return invalid(d.key, fmt.Sprintf("config: %s must be a duration, got %q", d.key, v))
+			}
+			*d.dst = parsed
+		}
+	}
+	return nil
+}
+
+func (c Config) validateInputs() error {
+	if c.MaxFileSizeBytes <= 0 {
+		return invalid("MAX_FILE_SIZE_MB", "config: MAX_FILE_SIZE_MB must be positive")
+	}
+	if len(c.UploadFormats) == 0 {
+		return invalid("UPLOAD_FORMATS", "config: UPLOAD_FORMATS must not be empty")
+	}
+	if c.FileStoreDir == "" {
+		return invalid("FILESTORE_LOCAL_DIR", "config: FILESTORE_LOCAL_DIR must not be empty")
+	}
+	if !slices.Contains([]string{providerMock, providerYandex, providerOpenAI}, c.SpeechProvider) {
+		return invalid("SPEECH_PROVIDER", fmt.Sprintf("config: unknown SPEECH_PROVIDER %q", c.SpeechProvider))
+	}
+	if c.SpeechProvider == providerYandex && !validSpeechKitFormats(c.UploadFormats) {
+		return invalid("UPLOAD_FORMATS", "config: UPLOAD_FORMATS for yandex must contain only ogg, mp3, or wav")
+	}
+	if !slices.Contains([]string{providerMock, providerOpenAI}, c.LLMProvider) {
+		return invalid("LLM_PROVIDER", fmt.Sprintf("config: unknown LLM_PROVIDER %q", c.LLMProvider))
+	}
+	return nil
+}
+
+func (c Config) validateProcessing() error {
+	if c.MockDelay < 0 {
+		return invalid("MOCK_DELAY", "config: MOCK_DELAY must not be negative")
+	}
+	if c.SpeechTimeout <= 0 {
+		return invalid("SPEECH_TIMEOUT", "config: SPEECH_TIMEOUT must be positive")
+	}
+	if c.LLMSummaryTimeout <= 0 {
+		return invalid("LLM_SUMMARY_TIMEOUT", "config: LLM_SUMMARY_TIMEOUT must be positive")
+	}
+	if c.LLMChatTimeout <= 0 {
+		return invalid("LLM_CHAT_TIMEOUT", "config: LLM_CHAT_TIMEOUT must be positive")
+	}
+	if c.LLMContextChars < 1 {
+		return invalid("LLM_CONTEXT_CHARS", "config: LLM_CONTEXT_CHARS must be positive")
+	}
+	if c.SearchLimit < 1 {
+		return invalid("SEARCH_LIMIT", "config: SEARCH_LIMIT must be positive")
+	}
+	return nil
+}
+
+func loadProvidersAndWorkers(c *Config, lookup func(string) (string, bool)) error {
+	loadLocations(c, lookup)
+	if v, ok := lookup("SPEECH_PROVIDER"); ok {
+		c.SpeechProvider = v
+	}
+	c.UploadFormats = uploadFormats(c.SpeechProvider, lookup)
+	if v, ok := lookup("LLM_PROVIDER"); ok {
+		c.LLMProvider = v
+	}
+	if v, ok := lookup("WORKER_COUNT"); ok {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return invalid("WORKER_COUNT", fmt.Sprintf("config: WORKER_COUNT must be an integer, got %q", v))
+		}
+		c.WorkerCount = n
+	}
+	return nil
 }

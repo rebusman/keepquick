@@ -20,6 +20,11 @@ Makefile
 **/.env
 **/.env.*
 
+# Local recordings (FILESTORE_LOCAL_DIR по умолчанию ./data/files); testdata/ нужен образу
+data
+recordings
+uploads
+
 # Temporary files and Go build outputs
 tmp
 **/.local

@@ -1,6 +1,9 @@
 package domain
 
-import "fmt"
+import (
+	"bytes"
+	"fmt"
+)
 
 // UploadPolicy проверяет формат и размер записи до создания встречи.
 type UploadPolicy struct {
@@ -31,4 +34,36 @@ func (p UploadPolicy) Validate(format string, declaredSize int64) error {
 		return fmt.Errorf("%w: limit %d bytes", ErrFileTooLarge, p.maxSize)
 	}
 	return nil
+}
+
+const ContentHeadBytes = 16
+
+func ValidateContent(format string, head []byte) error {
+	if len(head) == 0 {
+		return ErrEmptyRecording
+	}
+	if !contentMatchesFormat(format, head) {
+		return fmt.Errorf("%w: %s", ErrContentMismatch, format)
+	}
+	return nil
+}
+
+func contentMatchesFormat(format string, head []byte) bool {
+	switch format {
+	case "ogg":
+		return bytes.HasPrefix(head, []byte("OggS"))
+	case "mp3":
+		return mp3Signature(head)
+	case "wav":
+		return bytes.HasPrefix(head, []byte("RIFF")) && len(head) >= 12 && string(head[8:12]) == "WAVE"
+	case "m4a":
+		return len(head) >= 8 && string(head[4:8]) == "ftyp"
+	default:
+		return true
+	}
+}
+
+func mp3Signature(head []byte) bool {
+	return bytes.HasPrefix(head, []byte("ID3")) ||
+		len(head) >= 2 && head[0] == 0xFF && head[1]&0xE0 == 0xE0
 }

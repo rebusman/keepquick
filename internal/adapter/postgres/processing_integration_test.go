@@ -4,6 +4,7 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -90,6 +91,39 @@ func TestClaimRestoresSpeechOperation(t *testing.T) {
 	require.Equal(t, "speech-1", claimed[0].SpeechOperationID)
 	require.True(t, deadline.Equal(claimed[0].SpeechDeadlineAt))
 	require.Zero(t, claimed[0].Attempts)
+}
+
+type rollbackLeaseTx struct {
+	inner usecase.TxManager
+	cause error
+}
+
+func (tx rollbackLeaseTx) WithinTx(ctx context.Context, fn func(context.Context) error) error {
+	return tx.inner.WithinTx(ctx, func(txCtx context.Context) error {
+		if err := fn(txCtx); err != nil {
+			return err
+		}
+		return tx.cause
+	})
+}
+
+func TestExtendLeaseRollback(t *testing.T) {
+	pool := startMigratedPool(t)
+	owner := insertUser(t, pool, "telegram", "lease-owner")
+	id := insertJob(t, pool, insertMeeting(t, pool, owner, nil))
+	jobs := postgres.NewJobRepository(pool)
+	claimed, err := jobs.Claim(t.Context(), 1, leaseTTL)
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+	_, before := jobState(t, pool, id)
+	require.NotNil(t, before)
+
+	tx := rollbackLeaseTx{inner: postgres.NewTxManager(pool), cause: errors.New("force rollback")}
+	queue := usecase.NewJobQueue(jobs, tx, domain.RecoveryPolicy{})
+	err = queue.ExtendLease(t.Context(), id, claimed[0].ClaimID, 2*leaseTTL)
+	_, after := jobState(t, pool, id)
+	require.Equal(t, before, after)
+	require.ErrorIs(t, err, tx.cause)
 }
 
 func TestExtendAndTransitionFencing(t *testing.T) {

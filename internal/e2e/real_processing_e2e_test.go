@@ -49,7 +49,7 @@ func TestRealProviderProtocolFullPath(t *testing.T) {
 	f.runWorker(t)
 	user, err := f.users.RegisterUser(t.Context(), domain.PlatformTelegram, "e2e-real-protocol")
 	require.NoError(t, err)
-	recording := "audio fixture"
+	recording := "RIFF\x00\x00\x00\x00WAVEaudio fixture"
 	res, err := f.upload.UploadMeeting(t.Context(), user.ID, usecase.UploadInput{
 		SourceName: "short.wav", Format: "wav", MIME: "audio/wav",
 		DeclaredSize: int64(len(recording)), Content: strings.NewReader(recording),

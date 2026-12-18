@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"keepquick/internal/adapter/command"
+	"keepquick/internal/adapter/transport"
 	"keepquick/internal/adapter/transport/vk"
 	"keepquick/internal/domain"
 )
@@ -149,6 +151,29 @@ func TestVKAttachmentsAndReplies(t *testing.T) {
 	}
 }
 
+func TestVKAcknowledgesExecutedEventOnDeliveryFailure(t *testing.T) {
+	var sends atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sends.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	var commands atomic.Int32
+	bot := vk.New(handler(func(ctx context.Context, _ command.Request) command.Response {
+		commands.Add(1)
+		<-ctx.Done()
+		return command.Response{Parts: []string{"Не удалось выполнить команду"}}
+	}), vk.Options{
+		Token: "local", Secret: "valid", BaseURL: srv.URL, Client: srv.Client(),
+		CommandTimeout: 20 * time.Millisecond, SendTimeout: time.Second,
+	})
+	rec := callback(t, bot, `{"type":"message_new","secret":"valid","event_id":"e1",
+		"object":{"message":{"from_id":5,"peer_id":5,"text":"help"}}}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.EqualValues(t, 1, commands.Load())
+	require.EqualValues(t, 1, sends.Load(), "reply must be sent despite the command timeout")
+}
+
 func TestVKSendNotification(t *testing.T) {
 	t.Run("one message per part with random_id", func(t *testing.T) {
 		type sent struct{ peer, text, randomID, token string }
@@ -201,4 +226,44 @@ func TestVKSendNotification(t *testing.T) {
 		require.NotContains(t, buf.String(), "local")
 		require.NotContains(t, buf.String(), "текст уведомления")
 	})
+}
+
+func TestVKSendsRemainingPartsAfterOversizedConfirmation(t *testing.T) {
+	var mu sync.Mutex
+	var texts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		texts = append(texts, r.FormValue("message"))
+		mu.Unlock()
+		_, _ = io.WriteString(w, `{"response":42,"padding":"`+strings.Repeat("x", 200)+`"}`)
+	}))
+	defer srv.Close()
+	bot := vk.New(nil, vk.Options{
+		Token: "local", BaseURL: srv.URL, Client: srv.Client(), CommandTimeout: time.Second, MaxResponseBytes: 64,
+	})
+	err := bot.Send(t.Context(), "123", command.Response{Parts: []string{"первая", "вторая"}})
+	require.ErrorIs(t, err, transport.ErrResponseTooLarge, "overflow stays visible to the caller")
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"первая", "вторая"}, texts)
+}
+
+func TestVKShutdownCancelsSend(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var sends atomic.Int32
+	srv := httptest.NewServer(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { sends.Add(1); w.WriteHeader(http.StatusOK) }),
+	)
+	defer srv.Close()
+	bot := vk.New(handler(func(context.Context, command.Request) command.Response {
+		cancel()
+		return command.Response{Parts: []string{"test"}}
+	}), vk.Options{Client: srv.Client(), BaseURL: srv.URL, CommandTimeout: time.Second, Secret: "valid"})
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/vk/callback", strings.NewReader(
+		`{"type":"message_new","secret":"valid","event_id":"id","object":{"message":{"from_id":5,"peer_id":5,"text":"help"}}}`,
+	))
+	bot.ServeHTTP(httptest.NewRecorder(), req)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.Zero(t, sends.Load())
 }

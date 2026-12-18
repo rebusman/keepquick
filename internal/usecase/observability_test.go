@@ -67,7 +67,7 @@ func TestRegistrationAndUploadLogs(t *testing.T) {
 	_, err = f.uc.UploadMeeting(
 		t.Context(),
 		7,
-		UploadInput{Format: "ogg", Content: strings.NewReader("private-recording")},
+		UploadInput{Format: "ogg", Content: strings.NewReader("OggS private-recording")},
 	)
 	if err != nil {
 		t.Fatal(err)

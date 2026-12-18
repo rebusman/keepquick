@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -22,29 +23,48 @@ func (b *Bot) Send(ctx context.Context, externalID string, response command.Resp
 }
 
 func (b *Bot) send(ctx context.Context, recipient string, response command.Response) error {
+	base, err := newRandomID()
+	if err != nil {
+		return err
+	}
+	next := base
+	var oversized error
 	for _, part := range response.Parts {
-		if err := b.sendMessage(ctx, recipient, "message", part); err != nil {
+		err = b.sendMessage(ctx, recipient, next, "message", part)
+		next++
+		if errors.Is(err, transport.ErrResponseTooLarge) {
+			oversized = err
+			continue
+		}
+		if err != nil {
 			return err
 		}
 	}
 	if response.File == nil {
-		return nil
+		return oversized
 	}
 	ref, err := b.uploadDocument(ctx, recipient, response.File)
 	if err != nil {
 		return err
 	}
-	return b.sendMessage(ctx, recipient, "attachment", ref)
+	if err = b.sendMessage(ctx, recipient, next, "attachment", ref); err != nil {
+		return err
+	}
+	return oversized
 }
 
-func (b *Bot) sendMessage(ctx context.Context, recipient, field, value string) error {
+func newRandomID() (uint32, error) {
+	const headroom = 1 << 30
 	var bits [4]byte
 	if _, err := rand.Read(bits[:]); err != nil {
-		return fmt.Errorf("VK message ID: %w", err)
+		return 0, fmt.Errorf("VK message ID: %w", err)
 	}
-	randomID := strconv.FormatUint(uint64(max(binary.BigEndian.Uint32(bits[:])>>1, 1)), 10)
+	return max(binary.BigEndian.Uint32(bits[:])%headroom, 1), nil
+}
+
+func (b *Bot) sendMessage(ctx context.Context, recipient string, randomID uint32, field, value string) error {
 	return b.call(ctx, "messages.send", url.Values{
-		"peer_id": {recipient}, "random_id": {randomID}, field: {value},
+		"peer_id": {recipient}, "random_id": {strconv.FormatUint(uint64(randomID), 10)}, field: {value},
 	}, nil)
 }
 
@@ -102,7 +122,7 @@ func (b *Bot) upload(ctx context.Context, endpoint string, file *command.File) (
 	var uploaded struct {
 		File string `json:"file"`
 	}
-	if decodeErr := transport.Decode(b.opts.Client, req, &uploaded); decodeErr != nil {
+	if decodeErr := transport.Decode(b.opts.Client, req, &uploaded, b.opts.MaxResponseBytes); decodeErr != nil {
 		return "", fmt.Errorf("VK document upload: %w", decodeErr)
 	}
 	if uploaded.File == "" {
@@ -126,7 +146,7 @@ func (b *Bot) call(ctx context.Context, method string, values url.Values, result
 			Code int `json:"error_code"`
 		} `json:"error"`
 	}
-	if decodeErr := transport.Decode(b.opts.Client, req, &reply); decodeErr != nil {
+	if decodeErr := transport.Decode(b.opts.Client, req, &reply, b.opts.MaxResponseBytes); decodeErr != nil {
 		return fmt.Errorf("VK %s response: %w", method, decodeErr)
 	}
 	if reply.Error != nil {

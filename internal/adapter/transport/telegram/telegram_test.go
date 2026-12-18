@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"keepquick/internal/adapter/command"
+	"keepquick/internal/adapter/transport"
 	"keepquick/internal/adapter/transport/telegram"
 	"keepquick/internal/domain"
 )
@@ -32,6 +35,538 @@ func (h handler) Handle(ctx context.Context, req command.Request) command.Respon
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestTelegramAudioFormat(t *testing.T) {
+	for _, tc := range []struct{ mime, format, head string }{
+		{"audio/opus", "ogg", "OggS12345678"},
+		{"audio/x-wav", "wav", "RIFF1234WAVE"},
+		{"audio/ogg; codecs=opus", "ogg", "OggS12345678"},
+		{"application/octet-stream", "mp3", "ID3 recording"},
+		{"", "mp3", "ID3 recording"},
+		{"text/plain", "mp3", "arbitrary text"},
+	} {
+		t.Run(tc.mime, func(t *testing.T) {
+			var attachment *command.Attachment
+			bot := telegram.New(handler(func(_ context.Context, req command.Request) command.Response {
+				attachment = req.Attachment
+				return command.Response{}
+			}), telegram.Options{CommandTimeout: time.Second})
+			msg := &telegram.Message{Audio: &telegram.Attachment{Name: "record.mp3", MIME: tc.mime}}
+			msg.From.ID, msg.Chat.Type = 1, "private"
+			require.NoError(t, bot.HandleUpdate(t.Context(), telegram.Update{ID: 1, Message: msg}))
+			require.NotNil(t, attachment)
+			require.Equal(t, tc.format, attachment.Format)
+			err := domain.ValidateContent(attachment.Format, []byte(tc.head))
+			if tc.mime == "text/plain" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func updatesResponse(items ...string) *http.Response {
+	body := `{"ok":true,"result":[` + strings.Join(items, ",") + `]}`
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}
+}
+
+func TestTelegramShrinksBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		const item = `{"update_id":%d,"message":{"from":{"id":7},"chat":{"type":"private"},"text":"%s"}}`
+		payload := strings.Repeat("x", 2400)
+		first, second := fmt.Sprintf(item, 7, payload), fmt.Sprintf(item, 12, payload)
+		var acknowledged bool
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.FormValue("offset") {
+			case "0":
+				if req.FormValue("limit") == "1" {
+					return updatesResponse(first), nil
+				}
+				return updatesResponse(first, second), nil
+			case "8":
+				return updatesResponse(second), nil
+			case "13":
+				acknowledged = true
+			default:
+				t.Error("unexpected offset", req.FormValue("offset"))
+			}
+			cancel()
+			return updatesResponse(), nil
+		})}
+		var ids []string
+		bot := telegram.New(handler(func(_ context.Context, req command.Request) command.Response {
+			ids = append(ids, req.SourceEventID)
+			return command.Response{}
+		}), telegram.Options{Client: client, CommandTimeout: time.Second, MaxResponseBytes: 4096})
+		bot.Run(ctx)
+		require.Equal(t, []string{"7", "12"}, ids)
+		require.True(t, acknowledged)
+	})
+}
+
+type reducedBatchAPI struct {
+	cancel                                          context.CancelFunc
+	firstAttempted, firstDelivered, secondDelivered atomic.Bool
+	premature                                       bool
+}
+
+func (a *reducedBatchAPI) RoundTrip(req *http.Request) (*http.Response, error) {
+	code, body := http.StatusOK, `{"ok":true}`
+	switch req.URL.Path {
+	case "/bottoken/getUpdates":
+		body = a.updates(req.FormValue("offset"), req.FormValue("limit"))
+	case "/bottoken/sendMessage":
+		code, body = a.send(req.FormValue("chat_id"))
+	}
+	return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func (a *reducedBatchAPI) updates(offset, limit string) string {
+	const (
+		prefix = `{"update_id":%d,"message":{"from":{"id":%d},"chat":{"type":"private"},"text":"%s"}}`
+	)
+	all := []struct {
+		id, sender int
+		text       string
+	}{{8, 321, "load"}, {9, 123, "status"}, {10, 555, strings.Repeat("x", 1000)}}
+	from, _ := strconv.Atoi(offset)
+	size, _ := strconv.Atoi(limit)
+	if from > 8 {
+		a.premature = a.premature || !a.firstDelivered.Load()
+	}
+	if from > 9 {
+		a.cancel()
+	}
+	var items []string
+	for _, u := range all {
+		if u.id >= from && len(items) < size {
+			items = append(items, fmt.Sprintf(prefix, u.id, u.sender, u.text))
+		}
+	}
+	return `{"ok":true,"result":[` + strings.Join(items, ",") + `]}`
+}
+
+func (a *reducedBatchAPI) send(recipient string) (int, string) {
+	if recipient != "321" {
+		a.secondDelivered.Store(true)
+		return http.StatusOK, `{"ok":true}`
+	}
+	a.firstAttempted.Store(true)
+	if !a.secondDelivered.Load() {
+		return http.StatusTooManyRequests, `{"ok":false,"error_code":429,"parameters":{"retry_after":3}}`
+	}
+	a.firstDelivered.Store(true)
+	return http.StatusOK, `{"ok":true}`
+}
+
+func TestTelegramReducedBatchPollsPastPendingReply(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		api := &reducedBatchAPI{cancel: cancel}
+		var commands atomic.Int32
+		bot := telegram.New(handler(func(context.Context, command.Request) command.Response {
+			commands.Add(1)
+			return command.Response{Parts: []string{"Ответ"}}
+		}), telegram.Options{
+			Token: "token", Client: &http.Client{Transport: api}, CommandTimeout: time.Second, MaxResponseBytes: 600,
+		})
+		bot.Run(ctx)
+		require.True(t, api.secondDelivered.Load(), "another user's command stalled behind a reduced batch")
+		require.True(t, api.firstDelivered.Load())
+		require.False(t, api.premature, "offset advanced past an undelivered reply")
+		require.EqualValues(t, 2, commands.Load())
+	})
+}
+
+func TestTelegramDoesNotResendOversizedConfirmation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		var sends atomic.Int32
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			body := `{"ok":true,"result":[]}`
+			switch req.URL.Path {
+			case "/bottoken/getUpdates":
+				if req.FormValue("offset") == "9" {
+					cancel()
+				} else {
+					body = `{"ok":true,"result":[{"update_id":8,"message":{"from":{"id":321},` +
+						`"chat":{"type":"private"},"text":"help"}}]}`
+				}
+			case "/bottoken/sendMessage":
+				sends.Add(1)
+				body = `{"ok":true,"result":{"text":"` + strings.Repeat("x", 400) + `"}}`
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		var logs bytes.Buffer
+		bot := telegram.New(handler(func(context.Context, command.Request) command.Response {
+			return command.Response{Parts: []string{"Секретный ответ"}}
+		}), telegram.Options{
+			Token: "token", Client: client, CommandTimeout: time.Second, MaxResponseBytes: 300,
+			Logger: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		})
+		bot.Run(ctx)
+		require.EqualValues(t, 1, sends.Load(), "accepted message was sent again")
+		require.Contains(t, logs.String(), "confirmation exceeds response limit")
+		require.NotContains(t, logs.String(), "[FIX")
+		require.NotContains(t, logs.String(), "Секретный")
+	})
+}
+
+func TestTelegramSendsRemainingPartsAfterOversizedConfirmation(t *testing.T) {
+	response := command.Response{
+		Parts: []string{"one", "two"},
+		File:  &command.File{Name: "notes.txt", Text: "document"},
+	}
+	newBot := func(h transport.Handler, sent *[]string, mu *sync.Mutex) *telegram.Bot {
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			body := `{"ok":true,"result":[]}`
+			switch req.URL.Path {
+			case "/bottoken/sendMessage":
+				mu.Lock()
+				*sent = append(*sent, req.FormValue("text"))
+				mu.Unlock()
+				body = `{"ok":true,"result":{"text":"` + strings.Repeat("x", 400) + `"}}`
+			case "/bottoken/sendDocument":
+				mu.Lock()
+				*sent = append(*sent, "document")
+				mu.Unlock()
+				body = `{"ok":true}`
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		return telegram.New(h, telegram.Options{
+			Token: "token", Client: client, CommandTimeout: time.Second, MaxResponseBytes: 300,
+		})
+	}
+
+	t.Run("send", func(t *testing.T) {
+		var mu sync.Mutex
+		var sent []string
+		err := newBot(nil, &sent, &mu).Send(t.Context(), "321", response)
+		require.ErrorIs(t, err, transport.ErrResponseTooLarge, "overflow stays visible to the caller")
+		require.Equal(t, []string{"one", "two", "document"}, sent)
+	})
+
+	t.Run("run", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			var mu sync.Mutex
+			var sent []string
+			var stopped atomic.Bool
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				body := `{"ok":true,"result":[]}`
+				switch req.URL.Path {
+				case "/bottoken/getUpdates":
+					if req.FormValue("offset") == "9" {
+						if stopped.CompareAndSwap(false, true) {
+							cancel()
+						}
+					} else {
+						body = `{"ok":true,"result":[{"update_id":8,"message":{"from":{"id":321},` +
+							`"chat":{"type":"private"},"text":"help"}}]}`
+					}
+				case "/bottoken/sendMessage":
+					mu.Lock()
+					sent = append(sent, req.FormValue("text"))
+					mu.Unlock()
+					body = `{"ok":true,"result":{"text":"` + strings.Repeat("x", 400) + `"}}`
+				case "/bottoken/sendDocument":
+					mu.Lock()
+					sent = append(sent, "document")
+					mu.Unlock()
+					body = `{"ok":true}`
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			var commands atomic.Int32
+			bot := telegram.New(handler(func(context.Context, command.Request) command.Response {
+				commands.Add(1)
+				return response
+			}), telegram.Options{Token: "token", Client: client, CommandTimeout: time.Second, MaxResponseBytes: 300})
+			bot.Run(ctx)
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, []string{"one", "two", "document"}, sent, "each accepted message is sent exactly once")
+			require.EqualValues(t, 1, commands.Load())
+		})
+	})
+}
+
+type quietWindowAPI struct {
+	mu            sync.Mutex
+	cancel        context.CancelFunc
+	firstAttempts int
+}
+
+func (a *quietWindowAPI) RoundTrip(req *http.Request) (*http.Response, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	code, body := http.StatusOK, `{"ok":true}`
+	switch req.URL.Path {
+	case "/bottoken/getUpdates":
+		body = a.updates(req.FormValue("offset"), req.FormValue("limit"))
+	case "/bottoken/sendMessage":
+		if req.FormValue("chat_id") == "321" {
+			a.firstAttempts++
+			if a.firstAttempts == 1 {
+				code, body = http.StatusTooManyRequests, `{"ok":false,"error_code":429,"parameters":{"retry_after":4}}`
+			}
+		}
+	}
+	return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func (a *quietWindowAPI) updates(offset, limit string) string {
+	const format = `{"update_id":%d,"message":{"from":{"id":%d},"chat":{"type":"private"},"text":"%s"}}`
+	all := []struct {
+		id, sender int
+		text       string
+	}{{8, 321, "first"}, {9, 123, strings.Repeat("x", 250)}}
+	from, _ := strconv.Atoi(offset)
+	size, _ := strconv.Atoi(limit)
+	if from > 9 {
+		a.cancel()
+	}
+	var items []string
+	for _, u := range all {
+		if u.id >= from && len(items) < size {
+			items = append(items, fmt.Sprintf(format, u.id, u.sender, u.text))
+		}
+	}
+	return `{"ok":true,"result":[` + strings.Join(items, ",") + `]}`
+}
+
+func TestTelegramWaitsQuietlyForPendingReplyWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		var logs bytes.Buffer
+		var commands atomic.Int32
+		bot := telegram.New(handler(func(context.Context, command.Request) command.Response {
+			commands.Add(1)
+			return command.Response{Parts: []string{"ok"}}
+		}), telegram.Options{
+			Token: "token", Client: &http.Client{Transport: &quietWindowAPI{cancel: cancel}},
+			CommandTimeout: time.Second, MaxResponseBytes: 400,
+			Logger: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		})
+		bot.Run(ctx)
+		require.EqualValues(t, 2, commands.Load(), "both commands run once after the window opens")
+		require.Contains(t, logs.String(), "batch_too_large", "the wait itself stays diagnosable")
+		for line := range strings.SplitSeq(logs.String(), "\n") {
+			if strings.Contains(line, "batch_too_large") {
+				require.NotContains(t, line, "level=WARN", "waiting for a pending reply is expected, not a warning")
+			}
+		}
+		require.NotContains(t, logs.String(), "[FIX")
+	})
+}
+
+func TestTelegramRetriesOversizedErrorBody(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+				defer cancel()
+				var sends atomic.Int32
+				client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					code, body := http.StatusOK, `{"ok":true,"result":[]}`
+					switch req.URL.Path {
+					case "/bottoken/getUpdates":
+						if req.FormValue("offset") == "9" {
+							cancel()
+						} else {
+							body = `{"ok":true,"result":[{"update_id":8,"message":{"from":{"id":321},` +
+								`"chat":{"type":"private"},"text":"help"}}]}`
+						}
+					case "/bottoken/sendMessage":
+						sends.Add(1)
+						code = status
+						body = fmt.Sprintf(
+							`{"ok":false,"error_code":%d,"description":"%s"}`, status, strings.Repeat("x", 400),
+						)
+					}
+					return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}
+				var commands atomic.Int32
+				bot := telegram.New(handler(func(context.Context, command.Request) command.Response {
+					commands.Add(1)
+					return command.Response{Parts: []string{"Ответ"}}
+				}), telegram.Options{Token: "token", Client: client, CommandTimeout: time.Second, MaxResponseBytes: 300})
+				bot.Run(ctx)
+				require.EqualValues(t, 5, sends.Load(), "transient status must keep its retries")
+				require.EqualValues(t, 1, commands.Load(), "delivery failure must not re-run the command")
+			})
+		})
+	}
+}
+
+type senderOrderAPI struct {
+	mu                      sync.Mutex
+	cancel                  context.CancelFunc
+	otherDelivered          bool
+	firstDelivered          bool
+	delivered               []string
+	premature, acknowledged bool
+}
+
+func (a *senderOrderAPI) RoundTrip(req *http.Request) (*http.Response, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	code, body := http.StatusOK, `{"ok":true}`
+	switch req.URL.Path {
+	case "/bottoken/getUpdates":
+		body = a.updates(req.FormValue("offset"), req.FormValue("limit"))
+	case "/bottoken/sendMessage":
+		code, body = a.send(req.FormValue("chat_id"), req.FormValue("text"))
+	}
+	return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func (a *senderOrderAPI) updates(offset, limit string) string {
+	const format = `{"update_id":%d,"message":{"from":{"id":%d},"chat":{"type":"private"},"text":"%s"}}`
+	all := []struct {
+		id, sender int
+		text       string
+	}{{8, 321, "first"}, {9, 321, "second"}, {10, 123, "other"}}
+	from, _ := strconv.Atoi(offset)
+	size, _ := strconv.Atoi(limit)
+	if from > 8 && !a.firstDelivered {
+		a.premature = true
+	}
+	if from > 10 {
+		a.acknowledged = len(a.delivered) == 3
+		a.cancel()
+	}
+	var items []string
+	for _, u := range all {
+		if u.id >= from && len(items) < size {
+			items = append(items, fmt.Sprintf(format, u.id, u.sender, u.text))
+		}
+	}
+	return `{"ok":true,"result":[` + strings.Join(items, ",") + `]}`
+}
+
+func (a *senderOrderAPI) send(recipient, text string) (int, string) {
+	if recipient == "321" && text == "first" && !a.firstDelivered {
+		if !a.otherDelivered {
+			return http.StatusTooManyRequests, `{"ok":false,"error_code":429,"parameters":{"retry_after":3}}`
+		}
+		a.firstDelivered = true
+	}
+	if recipient != "321" {
+		a.otherDelivered = true
+	}
+	a.delivered = append(a.delivered, text)
+	return http.StatusOK, `{"ok":true}`
+}
+
+func TestTelegramKeepsSenderOrderDuringRateLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		api := &senderOrderAPI{cancel: cancel}
+		var mu sync.Mutex
+		var executed []string
+		bot := telegram.New(handler(func(_ context.Context, req command.Request) command.Response {
+			mu.Lock()
+			executed = append(executed, req.Text)
+			mu.Unlock()
+			return command.Response{Parts: []string{req.Text}}
+		}), telegram.Options{Token: "token", Client: &http.Client{Transport: api}, CommandTimeout: time.Second})
+		bot.Run(ctx)
+
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		mu.Lock()
+		defer mu.Unlock()
+		require.ElementsMatch(t, []string{"first", "second", "other"}, executed, "each command runs exactly once")
+		require.Less(t, slices.Index(executed, "first"), slices.Index(executed, "second"))
+		require.Less(t, slices.Index(api.delivered, "other"), slices.Index(api.delivered, "first"),
+			"another user's reply waited for a rate-limited sender")
+		require.Less(t, slices.Index(api.delivered, "first"), slices.Index(api.delivered, "second"))
+		require.False(t, api.premature, "offset advanced past an undelivered reply")
+		require.True(t, api.acknowledged, "all updates must be acknowledged after delivery")
+	})
+}
+
+func TestTelegramOversizedUpdate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		var log bytes.Buffer
+		var attempts []time.Time
+		var polls int
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			polls++
+			if req.FormValue("offset") != "0" || polls > 20 {
+				t.Error("oversized update acknowledged or polling without backoff")
+				cancel()
+			}
+			if req.FormValue("limit") == "1" {
+				attempts = append(attempts, time.Now())
+				if len(attempts) == 2 {
+					cancel()
+				}
+			}
+			return updatesResponse(`{"update_id":5,"message":{"text":"` + strings.Repeat("secret", 100) + `"}}`), nil
+		})}
+		bot := telegram.New(nil, telegram.Options{
+			Client: client, MaxResponseBytes: 256, Logger: slog.New(slog.NewTextHandler(&log, nil)),
+		})
+		bot.Run(ctx)
+		require.Len(t, attempts, 2)
+		require.GreaterOrEqual(t, attempts[1].Sub(attempts[0]), time.Second)
+		require.Contains(t, log.String(), "update_too_large")
+		require.NotContains(t, log.String(), "secret")
+	})
+}
+
+func TestTelegramResumesAfterLimitIncrease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const item = `{"update_id":42,"message":{"from":{"id":7},"chat":{"type":"private"},"text":"help"}}`
+		var acknowledged bool
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.FormValue("offset") {
+			case "0":
+				if !acknowledged {
+					return updatesResponse(item), nil
+				}
+			case "43":
+				acknowledged = true
+			default:
+				t.Error("unexpected offset", req.FormValue("offset"))
+			}
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})}
+		var ids []string
+		h := handler(func(_ context.Context, req command.Request) command.Response {
+			ids = append(ids, req.SourceEventID)
+			return command.Response{}
+		})
+		run := func(limit int64) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			telegram.New(h, telegram.Options{
+				Client: client, MaxResponseBytes: limit, CommandTimeout: time.Second,
+			}).Run(ctx)
+		}
+		run(64)
+		require.Empty(t, ids)
+		require.False(t, acknowledged)
+		run(1024)
+		require.Equal(t, []string{"42"}, ids)
+		require.True(t, acknowledged)
+	})
+}
 
 func TestTelegramIgnoresGroupMessage(t *testing.T) {
 	called := false
@@ -263,6 +798,69 @@ func TestTelegramWaitsForRetryAfter(t *testing.T) {
 	})
 }
 
+type deliveryCase struct {
+	name      string
+	code      int
+	body      string
+	wantSends int
+	wantSpan  time.Duration
+}
+
+func TestTelegramBoundsDeliveryRetries(t *testing.T) {
+	for _, test := range []deliveryCase{
+		{"multipart", http.StatusServiceUnavailable, `{"ok":false,"error_code":503}`, 5, 3 * time.Second},
+		{"attempt limit", http.StatusServiceUnavailable, `{"ok":false,"error_code":503}`, 5, 4 * time.Second},
+		{"deadline", http.StatusTooManyRequests,
+			`{"ok":false,"error_code":429,"parameters":{"retry_after":50}}`, 3, 100 * time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { checkDelivery(t, test) })
+		})
+	}
+}
+
+func checkDelivery(t *testing.T, test deliveryCase) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+	defer cancel()
+	var mu sync.Mutex
+	var sent []time.Time
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		body := `{"ok":true,"result":[]}`
+		code := http.StatusOK
+		switch req.URL.Path {
+		case "/bottoken/getUpdates":
+			if req.FormValue("offset") != "9" {
+				body = `{"ok":true,"result":[{"update_id":8,"message":{"from":{"id":321},` +
+					`"chat":{"type":"private"},"text":"help"}}]}`
+			} else {
+				cancel()
+			}
+		case "/bottoken/sendMessage":
+			sent = append(sent, time.Now())
+			code, body = test.code, test.body
+			if test.name == "multipart" && len(sent) == 1 {
+				code, body = http.StatusOK, `{"ok":true}`
+			}
+		}
+		return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	var commands atomic.Int32
+	bot := telegram.New(handler(func(context.Context, command.Request) command.Response {
+		commands.Add(1)
+		if test.name == "multipart" {
+			return command.Response{Parts: []string{"one", "two"}}
+		}
+		return command.Response{Parts: []string{"Ответ"}}
+	}), telegram.Options{Token: "token", Client: client, CommandTimeout: time.Second})
+	bot.Run(ctx)
+	require.Len(t, sent, test.wantSends)
+	require.Equal(t, test.wantSpan, sent[len(sent)-1].Sub(sent[0]))
+	require.EqualValues(t, 1, commands.Load(), "delivery failure must not re-run the command")
+}
+
 type downloadTransport struct {
 	closed atomic.Bool
 }
@@ -466,4 +1064,54 @@ func TestTelegramSendNotification(t *testing.T) {
 		require.NotContains(t, buf.String(), "secret")
 		require.NotContains(t, buf.String(), "текст уведомления")
 	})
+}
+
+func TestDownloadWithinBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		msg := &telegram.Message{Voice: &telegram.Attachment{ID: "voice"}}
+		msg.From.ID = 1
+		msg.Chat.Type = "private"
+		api := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"ok":true,"result":{"file_path":"voice.ogg"}}`)),
+			}, nil
+		})}
+		download := &http.Client{
+			Timeout: time.Minute,
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				select {
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				case <-time.After(40 * time.Second):
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("OggS"))}, nil
+				}
+			}),
+		}
+		var opened bool
+		bot := telegram.New(handler(func(ctx context.Context, req command.Request) command.Response {
+			stream, err := req.Attachment.Open(ctx)
+			require.NoError(t, err)
+			require.NoError(t, stream.Close())
+			opened = true
+			return command.Response{}
+		}), telegram.Options{Client: api, Downloads: download, CommandTimeout: 100 * time.Second, SendTimeout: 10 * time.Second})
+		require.NoError(t, bot.HandleUpdate(t.Context(), telegram.Update{ID: 1, Message: msg}))
+		require.True(t, opened)
+	})
+}
+
+func TestPlatformResponseLimit(t *testing.T) {
+	const body = `{"ok":true}  `
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	for _, delta := range []int64{0, 1} {
+		bot := telegram.New(
+			nil,
+			telegram.Options{Client: client, SendTimeout: time.Second, MaxResponseBytes: int64(len(body)) - delta},
+		)
+		err := bot.Send(t.Context(), "1", command.Response{Parts: []string{"test"}})
+		require.Equal(t, delta == 0, err == nil)
+	}
 }

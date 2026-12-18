@@ -33,7 +33,7 @@ func TestProviderErrorContract(t *testing.T) {
 		{http.StatusRequestTimeout, "", usecase.ErrProviderTimeout},
 		{http.StatusGatewayTimeout, "", usecase.ErrUnavailable},
 		{http.StatusUnauthorized, "", usecase.ErrProviderAuth},
-		{http.StatusUnsupportedMediaType, "", usecase.ErrUnsupportedInput},
+		{http.StatusUnsupportedMediaType, "", usecase.ErrProviderConfig},
 		{http.StatusBadGateway, "", usecase.ErrUnavailable},
 		{http.StatusOK, "broken JSON", usecase.ErrInvalidResponse},
 	}
@@ -129,4 +129,19 @@ func TestSpeechKitContract(t *testing.T) {
 	transcript, err := client.Result(t.Context(), op.ID)
 	require.NoError(t, err)
 	require.Equal(t, domain.Transcript{Text: "first second", Provider: "yandex", Model: "general"}, transcript)
+}
+
+func TestSpeechResponseTooLarge(t *testing.T) {
+	const body = `{"id":"op-1","done":true}`
+	server := httptest.NewServer(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) }),
+	)
+	defer server.Close()
+	client := yandex.New(
+		source{},
+		server.Client(),
+		yandex.Options{OperationsURL: server.URL, MaxResponseBytes: int64(len(body) - 1)},
+	)
+	_, err := client.Status(t.Context(), "op-1")
+	require.ErrorIs(t, err, usecase.ErrResponseTooLarge)
 }

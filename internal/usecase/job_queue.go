@@ -73,7 +73,10 @@ func (q *JobQueue) ClaimJobs(ctx context.Context, limit int, lease time.Duration
 
 // ExtendLease продлевает аренду текущего захвата задачи.
 func (q *JobQueue) ExtendLease(ctx context.Context, id int64, claimID int64, lease time.Duration) error {
-	if err := q.jobs.Extend(ctx, id, claimID, lease); err != nil {
+	err := q.tx.WithinTx(ctx, func(txCtx context.Context) error {
+		return q.jobs.Extend(txCtx, id, claimID, lease)
+	})
+	if err != nil {
 		return fmt.Errorf("extend lease: %w", err)
 	}
 	return nil
