@@ -23,14 +23,15 @@ type Handler interface {
 	Handle(context.Context, command.Request) command.Response
 }
 
-// ErrProtocol означает неожиданный ответ платформы.
 const maxDecodeBody = 4 << 20
 
+// ErrProtocol означает неожиданный ответ платформы.
 var ErrProtocol = errors.New("invalid platform response")
 
-// StatusError содержит только код ответа платформы.
+// ErrResponseTooLarge означает, что ответ платформы превысил лимит размера.
 var ErrResponseTooLarge = fmt.Errorf("%w: response too large", ErrProtocol)
 
+// StatusError содержит только код ответа платформы.
 type StatusError int
 
 // Error возвращает код ответа платформы.

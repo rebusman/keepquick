@@ -43,8 +43,10 @@ type ChatUseCase struct {
 	logger  *slog.Logger
 }
 
+// ChatOption настраивает ChatUseCase.
 type ChatOption func(*ChatUseCase)
 
+// WithChatLogger задаёт логгер для чата.
 func WithChatLogger(logger *slog.Logger) ChatOption {
 	return func(c *ChatUseCase) {
 		c.logger = logger

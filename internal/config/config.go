@@ -226,6 +226,7 @@ func (c Config) validateOrphanSweep() error {
 	return nil
 }
 
+// ValidateOrphanSweep проверяет, что очистка оставляет время на загрузку и обработку команды.
 func (c Config) ValidateOrphanSweep(b Bots) error {
 	if c.OrphanFileMinAge < b.DownloadTimeout+b.CommandTimeout {
 		return invalid(

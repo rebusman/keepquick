@@ -190,20 +190,23 @@ type FileStore interface {
 	Delete(ctx context.Context, key string) error
 }
 
-// SampleSource открывает образец только внутри каталога тестовых данных.
+// StoredFile содержит ключ файла и время его последнего изменения.
 type StoredFile struct {
 	Key     string
 	ModTime time.Time
 }
 
+// FileLister перечисляет файлы хранилища партиями.
 type FileLister interface {
 	List(ctx context.Context, batch int, yield func([]StoredFile) error) error
 }
 
+// FileReferences определяет, на какие из переданных ключей есть ссылки.
 type FileReferences interface {
 	ReferencedKeys(ctx context.Context, keys []string) ([]string, error)
 }
 
+// SampleSource открывает образец только внутри каталога тестовых данных.
 type SampleSource interface {
 	Open(ctx context.Context, name string) (io.ReadCloser, error)
 }
@@ -253,16 +256,19 @@ type UploadResult struct {
 	Status domain.JobStatus
 }
 
+// ProcessedEvent содержит сведения о встрече, связанной с обработанным событием.
 type ProcessedEvent struct {
 	MeetingID int64
 	Status    domain.JobStatus
 	Deleted   bool
 }
 
+// ProcessedEventPurger удаляет записи об обработанных событиях старше заданной даты.
 type ProcessedEventPurger interface {
 	PurgeProcessedEvents(ctx context.Context, before time.Time) (int64, error)
 }
 
+// CommandEvents регистрирует команды для защиты от повторной обработки.
 type CommandEvents interface {
 	ClaimCommand(ctx context.Context, owner int64, eventID string) (bool, error)
 }

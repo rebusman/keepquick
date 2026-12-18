@@ -48,13 +48,13 @@ type Options struct {
 	NewTicker    func(time.Duration) Ticker
 }
 
-// Worker захватывает задачи в пределах свободных мест и обрабатывает их фиксированным пулом.
 type claimedJob struct {
 	domain.Job
 
 	expiresAt time.Time
 }
 
+// Worker захватывает задачи в пределах свободных мест и обрабатывает их фиксированным пулом.
 type Worker struct {
 	now       func() time.Time
 	logger    *slog.Logger

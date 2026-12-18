@@ -51,6 +51,7 @@ type Client struct {
 	maxBody              int64
 }
 
+// WithMaxResponseBytes задаёт предел размера ответа API в байтах.
 func (c *Client) WithMaxResponseBytes(limit int64) *Client {
 	c.maxBody = limit
 	return c

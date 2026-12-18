@@ -79,6 +79,7 @@ func (r *MeetingRepository) duplicate(ctx context.Context, owner int64, eventID 
 	return &domain.DuplicateEventError{MeetingID: id}
 }
 
+// FindEvent ищет результат обработки события по владельцу и идентификатору события.
 func (r *MeetingRepository) FindEvent(
 	ctx context.Context,
 	owner int64,

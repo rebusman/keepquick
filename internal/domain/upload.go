@@ -36,8 +36,10 @@ func (p UploadPolicy) Validate(format string, declaredSize int64) error {
 	return nil
 }
 
+// ContentHeadBytes задаёт число начальных байтов для проверки формата записи.
 const ContentHeadBytes = 16
 
+// ValidateContent проверяет соответствие начала записи заявленному формату.
 func ValidateContent(format string, head []byte) error {
 	if len(head) == 0 {
 		return ErrEmptyRecording

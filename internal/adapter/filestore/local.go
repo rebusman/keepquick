@@ -126,6 +126,7 @@ func (s *LocalFileStore) Open(ctx context.Context, key string) (io.ReadCloser, e
 	return file, nil
 }
 
+// List передаёт сведения о файлах в yield партиями.
 func (s *LocalFileStore) List(ctx context.Context, batch int, yield func([]usecase.StoredFile) error) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("filestore: %w", err)

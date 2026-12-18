@@ -52,8 +52,10 @@ func ClassifyBodyError(err error) error {
 	return ErrInvalidResponse
 }
 
+// DefaultMaxResponseBytes задаёт предел размера ответа провайдера по умолчанию.
 const DefaultMaxResponseBytes = 8 << 20
 
+// ErrResponseTooLarge означает, что ответ провайдера превысил лимит размера.
 var ErrResponseTooLarge = fmt.Errorf("response too large: %w", ErrInvalidResponse)
 
 type limitedReader struct {
@@ -73,9 +75,16 @@ func (l *limitedReader) Read(p []byte) (int, error) {
 	if l.left < 0 {
 		return n - 1, ErrResponseTooLarge
 	}
-	return n, err
+	if err == io.EOF {
+		return n, io.EOF
+	}
+	if err != nil {
+		return n, fmt.Errorf("read provider response: %w", err)
+	}
+	return n, nil
 }
 
+// LimitResponse ограничивает чтение ответа и сообщает о превышении лимита через ErrResponseTooLarge.
 func LimitResponse(r io.Reader, limit int64) io.Reader {
 	if limit <= 0 {
 		limit = DefaultMaxResponseBytes
