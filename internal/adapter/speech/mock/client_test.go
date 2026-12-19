@@ -81,6 +81,20 @@ func TestFailFileUnavailable(t *testing.T) {
 	}
 }
 
+func TestResultConsumesOperation(t *testing.T) {
+	c := mock.New(t.TempDir(), 0)
+	op, err := c.Submit(context.Background(), domain.AudioRef{})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if _, err = c.Result(context.Background(), op.ID); err != nil {
+		t.Fatalf("Result: %v", err)
+	}
+	if _, err = c.Result(context.Background(), op.ID); !errors.Is(err, usecase.ErrUnavailable) {
+		t.Fatalf("second Result = %v, want unknown operation after consumption", err)
+	}
+}
+
 func TestDelayAndCancel(t *testing.T) {
 	c := mock.New(t.TempDir(), 40*time.Millisecond)
 	start := time.Now()

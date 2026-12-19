@@ -57,10 +57,12 @@ func (c *Client) Submit(ctx context.Context, f domain.AudioRef) (usecase.SpeechO
 	return usecase.SpeechOperation{ID: id, Completed: true}, nil
 }
 
-// Result возвращает подготовленную транскрипцию операции.
+// Result возвращает подготовленную транскрипцию операции и освобождает её: повторное чтение
+// той же операции возвращает неизвестную операцию.
 func (c *Client) Result(_ context.Context, op string) (domain.Transcript, error) {
 	c.mu.Lock()
 	t, ok := c.ops[op]
+	delete(c.ops, op)
 	c.mu.Unlock()
 	if !ok {
 		return domain.Transcript{}, fmt.Errorf("%w: unknown operation %q", usecase.ErrUnavailable, op)
