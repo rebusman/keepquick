@@ -226,12 +226,13 @@ func (c Config) validateOrphanSweep() error {
 	return nil
 }
 
-// ValidateOrphanSweep проверяет, что очистка оставляет время на загрузку и обработку команды.
+// ValidateOrphanSweep проверяет, что очистка оставляет время на загрузку, выполнение команды
+// и ответ LLM.
 func (c Config) ValidateOrphanSweep(b Bots) error {
-	if c.OrphanFileMinAge < b.DownloadTimeout+b.CommandTimeout {
+	if c.OrphanFileMinAge < b.DownloadTimeout+b.CommandTimeout+c.LLMChatTimeout {
 		return invalid(
 			"ORPHAN_FILE_MIN_AGE",
-			"config: ORPHAN_FILE_MIN_AGE must be at least DOWNLOAD_TIMEOUT + COMMAND_TIMEOUT",
+			"config: ORPHAN_FILE_MIN_AGE must be at least DOWNLOAD_TIMEOUT + COMMAND_TIMEOUT + LLM_CHAT_TIMEOUT",
 		)
 	}
 	return nil

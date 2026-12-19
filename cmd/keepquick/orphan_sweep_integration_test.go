@@ -51,14 +51,14 @@ func TestRunSweepsOrphanFiles(t *testing.T) {
 	for _, key := range []string{orphan, live, fresh} {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, key), []byte("rec"), 0o600))
 	}
-	for _, key := range []string{orphan, live} {
-		require.NoError(t, os.Chtimes(filepath.Join(dir, key), old, old))
-	}
 	_, err := db.ExecContext(ctx, `
 		WITH u AS (INSERT INTO users(platform, external_id) VALUES ('telegram', 'sweep') RETURNING id)
 		INSERT INTO meetings(user_id, file_key, mime, size_bytes)
 		SELECT id, $1, 'audio/ogg', 3 FROM u`, live)
 	require.NoError(t, err)
+	for _, key := range []string{orphan, live} {
+		require.NoError(t, os.Chtimes(filepath.Join(dir, key), old, old))
+	}
 
 	require.Eventually(t, func() bool {
 		_, statErr := os.Stat(filepath.Join(dir, orphan))

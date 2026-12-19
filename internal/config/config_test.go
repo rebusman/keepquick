@@ -378,7 +378,7 @@ func TestOrphanSweepSettings(t *testing.T) {
 	if err = c.ValidateOrphanSweep(bots); err != nil {
 		t.Fatalf("min age above upload budget: %v", err)
 	}
-	c.OrphanFileMinAge = 70 * time.Second
+	c.OrphanFileMinAge = 100 * time.Second
 	if err = c.ValidateOrphanSweep(bots); err != nil {
 		t.Fatalf("min age equal to upload budget: %v", err)
 	}
