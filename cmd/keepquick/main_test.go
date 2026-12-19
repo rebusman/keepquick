@@ -165,6 +165,20 @@ func TestPlatformDialRejectsLoopback(t *testing.T) {
 	require.Nil(t, conn)
 }
 
+func TestPlatformDialRejectsSharedAddress(t *testing.T) {
+	for _, address := range []string{
+		"100.100.100.200:1",
+		"192.0.2.10:1",
+		"198.51.100.7:1",
+		"203.0.113.9:1",
+		"240.1.2.3:1",
+	} {
+		conn, err := dialPublic(t.Context(), "tcp", address)
+		require.ErrorContains(t, err, "no reachable public platform address", address)
+		require.Nil(t, conn, address)
+	}
+}
+
 func TestNotifierWiring(t *testing.T) {
 	tgCalls := make(chan string, 4)
 	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
