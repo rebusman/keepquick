@@ -143,6 +143,8 @@ func statusReason(code string) string {
 		return "Запись слишком длинная для обработки."
 	case "unsupported_format":
 		return "Не удалось распознать формат записи."
+	case "unsupported_input":
+		return "Сервис обработки не принял запись: неверный формат или содержимое."
 	case "recording_missing":
 		return "Файл записи отсутствует."
 	case "provider_invalid_response", "invalid_response":

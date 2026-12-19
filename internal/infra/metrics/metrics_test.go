@@ -95,7 +95,7 @@ func TestProviderObservations(t *testing.T) {
 		{nil, "ok"}, {context.Canceled, "canceled"}, {context.DeadlineExceeded, "timeout"},
 		{usecase.ErrProviderTimeout, "timeout"}, {usecase.ErrRateLimited, "provider_rate_limited"},
 		{usecase.ErrUnavailable, "provider_unavailable"}, {usecase.ErrSpeechOperationFailed, "provider_unavailable"},
-		{usecase.ErrInvalidResponse, "provider_invalid_response"}, {usecase.ErrUnsupportedInput, "unsupported_format"},
+		{usecase.ErrInvalidResponse, "provider_invalid_response"}, {usecase.ErrUnsupportedInput, "unsupported_input"},
 		{usecase.ErrProviderAuth, "provider_misconfigured"}, {errors.New("private-driver"), "provider_error"},
 	} {
 		t.Run(tc.result+fmt.Sprint(tc.err), func(t *testing.T) {

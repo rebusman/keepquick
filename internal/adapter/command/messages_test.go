@@ -70,6 +70,8 @@ func TestNotificationMessages(t *testing.T) {
 				want: "Превышен лимит восстановлений после сбоев. Можно повторить обработку командой retry."},
 			{name: "transcript too long", reason: domain.TranscriptTooLongCode, want: "Запись слишком длинная для обработки."},
 			{name: "unsupported format", reason: "unsupported_format", want: "Не удалось распознать формат записи."},
+			{name: "unsupported input", reason: "unsupported_input",
+				want: "Сервис обработки не принял запись: неверный формат или содержимое."},
 			{name: "recording missing", reason: "recording_missing", want: "Файл записи отсутствует."},
 			{name: "invalid response", reason: "provider_invalid_response", want: "Сервис обработки вернул некорректный результат."},
 			{name: "unknown code", reason: "provider_misconfigured", want: "Не удалось обработать запись."},

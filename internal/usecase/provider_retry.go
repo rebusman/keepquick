@@ -83,8 +83,10 @@ func ProviderErrorCode(err error) (string, bool) {
 	switch {
 	case errors.Is(err, domain.ErrFileNotFound):
 		return "recording_missing", false
-	case errors.Is(err, domain.ErrUnsupportedFormat), errors.Is(err, ErrUnsupportedInput):
+	case errors.Is(err, domain.ErrUnsupportedFormat):
 		return "unsupported_format", false
+	case errors.Is(err, ErrUnsupportedInput):
+		return "unsupported_input", false
 	case errors.Is(err, domain.ErrTranscriptTooLong):
 		return domain.TranscriptTooLongCode, false
 	case errors.Is(err, ErrProviderAuth), errors.Is(err, ErrProviderConfig):

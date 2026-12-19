@@ -111,7 +111,7 @@ func TestProcessJobFinalNotifications(t *testing.T) {
 		wantReason  string
 	}{
 		{name: "attempts exhausted", stage: "submit", providerErr: ErrUnavailable, attempts: 1, wantReason: "provider_unavailable"},
-		{name: "terminal unsupported format", stage: "submit", providerErr: ErrUnsupportedInput, attempts: 0, wantReason: "unsupported_format"},
+		{name: "terminal unsupported input", stage: "submit", providerErr: ErrUnsupportedInput, attempts: 0, wantReason: "unsupported_input"},
 		{name: "terminal provider auth", stage: "submit", providerErr: ErrProviderAuth, attempts: 0, wantReason: "provider_misconfigured"},
 		{name: "terminal transcript too long", stage: "llm", providerErr: domain.ErrTranscriptTooLong, attempts: 0, wantReason: domain.TranscriptTooLongCode},
 	} {
