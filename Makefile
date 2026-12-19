@@ -4,7 +4,7 @@
 # сквозные — test-e2e, оба набора вместе — test-integration.
 TEST_DB_PKGS := ./internal/adapter/postgres ./internal/infra/migrate
 TEST_DB_CMD_PKG := ./cmd/keepquick
-TEST_DB_CMD_RUN := ^(TestMigrateUpPrintsVersion|TestRunMigrateOnStart)$
+TEST_DB_CMD_RUN := ^(TestMigrateUpPrintsVersion|TestRunMigrateOnStart|TestRunSweepsOrphanFiles)$
 TEST_E2E_PKGS := ./internal/e2e
 
 lint:
