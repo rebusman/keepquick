@@ -211,6 +211,25 @@ func TestSearchIdentifierFallback(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, hits, 1, "метасимволы LIKE экранируются: '_' не заменяет любой символ")
 	require.Equal(t, underscore, hits[0].ID)
+
+	// идентификатор только в транскрипции: запасная ветка ищет и транскрипции.
+	for _, tc := range []struct {
+		query, transcript, summary string
+	}{
+		{"C-777", "Заметили инцидент INC-777 в логах", "Обсудили планы"},
+		{"C-888", "Видели INC-888 в отчёте", ""},
+	} {
+		meeting := searchMeeting(t, pool, alice, tc.transcript, tc.summary)
+		require.NoError(t, pool.QueryRow(ctx,
+			`SELECT t.tsv @@ websearch_to_tsquery('russian', $2) FROM transcripts t WHERE t.meeting_id=$1`,
+			meeting, tc.query).Scan(&ftsMatches))
+		require.False(t, ftsMatches, "полнотекстовый запрос %q не должен находить часть идентификатора", tc.query)
+		hits, err = reads.Search(ctx, alice, usecase.SearchQuery{Query: tc.query, Limit: 10})
+		require.NoError(t, err)
+		require.Len(t, hits, 1, "запасная ветка находит %q в транскрипции", tc.query)
+		require.Equal(t, meeting, hits[0].ID)
+		require.Contains(t, hits[0].Snippet, usecase.MarkStart+tc.query+usecase.MarkStop)
+	}
 }
 
 // замер find на 1000 встречах владельца при 10000 встречах всего.

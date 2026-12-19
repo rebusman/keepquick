@@ -87,12 +87,16 @@ func (r *MeetingReader) searchLiteral(
 		return nil, nil
 	}
 	rows, err := querierFrom(ctx, r.pool).Query(ctx, `
-		SELECT m.id, m.created_at, j.status, coalesce(s.title, '') || ' ' || s.text
+		SELECT m.id, m.created_at, j.status,
+		       coalesce(s.title, '') || ' ' || coalesce(s.text, '') || ' ' || coalesce(t.text, '')
 		FROM meetings m
 		JOIN jobs j ON j.meeting_id = m.id
-		JOIN summaries s ON s.meeting_id = m.id
+		LEFT JOIN summaries s ON s.meeting_id = m.id
+		LEFT JOIN transcripts t ON t.meeting_id = m.id
 		WHERE m.user_id = $1
-		  AND (s.title ILIKE '%' || $2 || '%' ESCAPE '\' OR s.text ILIKE '%' || $2 || '%' ESCAPE '\')
+		  AND (s.title ILIKE '%' || $2 || '%' ESCAPE '\'
+		    OR s.text ILIKE '%' || $2 || '%' ESCAPE '\'
+		    OR t.text ILIKE '%' || $2 || '%' ESCAPE '\')
 		ORDER BY m.created_at DESC, m.id DESC
 		LIMIT $3`, owner, escapeLike(needle), q.Limit)
 	if err != nil {
