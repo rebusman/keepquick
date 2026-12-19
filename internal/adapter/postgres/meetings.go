@@ -65,7 +65,7 @@ func (r *MeetingRepository) Create(ctx context.Context, owner int64, meeting dom
 	return meeting, nil
 }
 
-// FindIDByEvent ищет ранее принятую доставку у указанного владельца.
+// duplicate находит ранее принятую встречу владельца по событию и возвращает DuplicateEventError с её ID.
 func (r *MeetingRepository) duplicate(ctx context.Context, owner int64, eventID string) error {
 	var id int64
 	err := querierFrom(ctx, r.pool).QueryRow(ctx,

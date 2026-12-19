@@ -19,7 +19,7 @@ type UserRepository interface {
 
 // MeetingRepository создаёт встречу и проверяет её существование у владельца.
 type MeetingRepository interface {
-	// FindIDByEvent возвращает domain.ErrNotFound при отсутствии события.
+	// FindEvent возвращает ProcessedEvent по событию владельца; при отсутствии события — domain.ErrNotFound.
 	FindEvent(ctx context.Context, owner int64, eventID string) (ProcessedEvent, error)
 	Create(ctx context.Context, owner int64, meeting domain.Meeting) (domain.Meeting, error)
 	Exists(ctx context.Context, owner int64, id int64) (bool, error)
