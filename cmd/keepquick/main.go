@@ -219,8 +219,9 @@ func assemble(
 	chats := usecase.NewChatUseCase(reader, reader, llm, postgres.NewChatRepository(pool, bots.DBTimeout),
 		cfg.LLMContextChars, cfg.LLMChatTimeout, usecase.WithChatLogger(logger))
 	events := postgres.NewProcessedEventRepository(pool)
+	delivery := usecase.NewCommandDelivery(events, usecase.WithCommandLease(command.DeliveryLease(bots.CommandTimeout)))
 	handler := command.New(users, uploads, queries, search, chats, manager, command.Options{
-		Delivery: usecase.NewCommandDelivery(events),
+		Delivery: delivery,
 		Formats:  cfg.UploadFormats, MaxBytes: cfg.MaxFileSizeBytes, Logger: logger,
 	})
 	cleanupUseCase := usecase.NewCleanup(postgres.NewCleanupRepository(pool), files, tx, system.Clock{},

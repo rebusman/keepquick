@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -10,12 +11,15 @@ import (
 	"keepquick/internal/usecase"
 )
 
-// ProcessedEventRepository очищает реестр обработанных событий по сроку.
+// ProcessedEventRepository очищает реестр обработанных событий по сроку и хранит ответы команд.
 type ProcessedEventRepository struct {
 	pool *pgxpool.Pool
 }
 
-var _ usecase.ProcessedEventPurger = (*ProcessedEventRepository)(nil)
+var (
+	_ usecase.ProcessedEventPurger = (*ProcessedEventRepository)(nil)
+	_ usecase.CommandEvents        = (*ProcessedEventRepository)(nil)
+)
 
 // NewProcessedEventRepository собирает репозиторий реестра обработанных событий.
 func NewProcessedEventRepository(pool *pgxpool.Pool) *ProcessedEventRepository {
@@ -41,13 +45,64 @@ func (r *ProcessedEventRepository) PurgeProcessedEvents(ctx context.Context, bef
 	return count, nil
 }
 
-// ClaimCommand резервирует событие до выполнения команды, в том числе между экземплярами бота.
-func (r *ProcessedEventRepository) ClaimCommand(ctx context.Context, owner int64, eventID string) (bool, error) {
-	tag, err := querierFrom(ctx, r.pool).Exec(ctx, `
-        INSERT INTO processed_events (owner_id, event_id) VALUES ($1, $2)
-        ON CONFLICT (owner_id, event_id) DO NOTHING`, owner, eventID)
+// ClaimCommand резервирует событие команды на lease или возвращает сохранённый ответ;
+// устаревшее незавершённое резервирование можно захватить повторно.
+func (r *ProcessedEventRepository) ClaimCommand(
+	ctx context.Context,
+	owner int64,
+	eventID string,
+	lease time.Duration,
+) (usecase.CommandClaim, error) {
+	var admitted bool
+	var responseJSON *string
+	err := querierFrom(ctx, r.pool).QueryRow(ctx, `
+        WITH claimed AS (
+            INSERT INTO processed_events (owner_id, event_id, claimed_at)
+            VALUES ($1, $2, now())
+            ON CONFLICT (owner_id, event_id) DO UPDATE
+            SET claimed_at = now()
+            WHERE processed_events.meeting_id IS NULL
+              AND processed_events.response IS NULL
+              AND processed_events.claimed_at <= now() - ($3 * interval '1 microsecond')
+            RETURNING 1
+        )
+        SELECT EXISTS (SELECT 1 FROM claimed),
+               (SELECT response::text FROM processed_events
+                WHERE owner_id = $1 AND event_id = $2 AND meeting_id IS NULL)`,
+		owner, eventID, lease.Microseconds()).Scan(&admitted, &responseJSON)
 	if err != nil {
-		return false, fmt.Errorf("postgres: claim command: %w", err)
+		return usecase.CommandClaim{}, fmt.Errorf("postgres: claim command: %w", err)
 	}
-	return tag.RowsAffected() == 1, nil
+	claim := usecase.CommandClaim{Admitted: admitted}
+	if responseJSON == nil {
+		return claim, nil
+	}
+	var reply usecase.CommandReply
+	if unmarshalErr := json.Unmarshal([]byte(*responseJSON), &reply); unmarshalErr != nil {
+		return usecase.CommandClaim{}, fmt.Errorf("postgres: decode command reply: %w", unmarshalErr)
+	}
+	claim.Reply = &reply
+	return claim, nil
+}
+
+// CompleteCommand сохраняет ответ выполненной команды вместе с event_id.
+func (r *ProcessedEventRepository) CompleteCommand(
+	ctx context.Context,
+	owner int64,
+	eventID string,
+	reply usecase.CommandReply,
+) error {
+	raw, err := json.Marshal(reply)
+	if err != nil {
+		return fmt.Errorf("postgres: encode command reply: %w", err)
+	}
+	_, err = querierFrom(ctx, r.pool).Exec(ctx, `
+        UPDATE processed_events
+        SET response = $3::jsonb, claimed_at = now()
+        WHERE owner_id = $1 AND event_id = $2 AND meeting_id IS NULL AND response IS NULL`,
+		owner, eventID, string(raw))
+	if err != nil {
+		return fmt.Errorf("postgres: complete command: %w", err)
+	}
+	return nil
 }

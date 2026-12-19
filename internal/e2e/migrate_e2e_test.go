@@ -76,8 +76,8 @@ func TestTwoInstancesMigrateOnStart(t *testing.T) {
 	var rows, version int64
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*), max(version_id) FROM goose_db_version`).
 		Scan(&rows, &version))
-	require.Equal(t, int64(6), rows)
-	require.Equal(t, int64(5), version)
+	require.Equal(t, int64(7), rows)
+	require.Equal(t, int64(6), version)
 }
 
 func instanceEnv(t *testing.T, connStr string, opsPort int) []string {

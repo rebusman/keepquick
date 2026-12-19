@@ -23,16 +23,16 @@ func TestUpAppliesAllMigrations(t *testing.T) {
 
 	version, err := migrate.Up(ctx, connStr)
 	require.NoError(t, err)
-	require.Equal(t, int64(5), version)
+	require.Equal(t, int64(6), version)
 	db := openSQL(t, connStr)
 	requireAppTables(t, db)
-	requireVersionRows(t, db, 6)
+	requireVersionRows(t, db, 7)
 
 	version, err = migrate.Up(ctx, connStr)
 	require.NoError(t, err)
-	require.Equal(t, int64(5), version)
+	require.Equal(t, int64(6), version)
 	requireAppTables(t, db)
-	requireVersionRows(t, db, 6)
+	requireVersionRows(t, db, 7)
 }
 
 func TestDownRollsBackOneVersion(t *testing.T) {
@@ -43,10 +43,10 @@ func TestDownRollsBackOneVersion(t *testing.T) {
 
 	version, err := migrate.Down(ctx, connStr)
 	require.NoError(t, err)
-	require.Equal(t, int64(4), version)
+	require.Equal(t, int64(5), version)
 	db := openSQL(t, connStr)
 	requireAppTables(t, db)
-	requireVersionRows(t, db, 5)
+	requireVersionRows(t, db, 6)
 	requireCount(
 		t,
 		db,
@@ -61,7 +61,7 @@ func TestProcessedEventsMigration(t *testing.T) {
 	_, err := migrate.Up(ctx, connStr)
 	require.NoError(t, err)
 	db := openSQL(t, connStr)
-	for range 2 {
+	for range 3 {
 		_, err = migrate.Down(ctx, connStr)
 		require.NoError(t, err)
 	}
@@ -74,13 +74,15 @@ func TestProcessedEventsMigration(t *testing.T) {
  ON e.owner_id=m.user_id AND e.meeting_id=m.id AND e.created_at=m.created_at WHERE e.event_id='legacy'`, 1)
 	requireCount(t, db, `SELECT count(*) FROM pg_indexes WHERE tablename = 'processed_events'
 		AND indexname IN ('processed_events_pkey', 'processed_events_created_idx')`, 2)
+	requireCount(t, db, `SELECT count(*) FROM information_schema.columns
+		WHERE table_name = 'processed_events' AND column_name IN ('response', 'claimed_at')`, 2)
 	const insert = `INSERT INTO processed_events (owner_id, event_id, meeting_id) VALUES (1, 'evt', 10)`
 	_, err = db.ExecContext(ctx, insert)
 	require.NoError(t, err)
 	_, err = db.ExecContext(ctx, insert)
 	require.Error(t, err, "pair owner+event is unique")
 
-	for range 2 {
+	for range 3 {
 		_, err = migrate.Down(ctx, connStr)
 		require.NoError(t, err)
 	}
@@ -96,7 +98,7 @@ func TestDownRefusesNonEmptyCleanupQueue(t *testing.T) {
 	_, err = db.ExecContext(ctx, `INSERT INTO file_cleanup_jobs (meeting_id, file_key) VALUES (1, 'pending-key')`)
 	require.NoError(t, err)
 
-	for range 3 {
+	for range 4 {
 		_, err = migrate.Down(ctx, connStr)
 		require.NoError(t, err)
 	}
@@ -118,7 +120,7 @@ func TestStatusReportsWithoutChanges(t *testing.T) {
 
 	pending, err := migrate.Status(ctx, connStr)
 	require.NoError(t, err)
-	require.Len(t, pending, 5)
+	require.Len(t, pending, 6)
 	for _, m := range pending {
 		require.False(t, m.Applied)
 	}
@@ -127,18 +129,18 @@ func TestStatusReportsWithoutChanges(t *testing.T) {
 
 	_, err = migrate.Up(ctx, connStr)
 	require.NoError(t, err)
-	requireVersionRows(t, db, 6)
+	requireVersionRows(t, db, 7)
 
 	applied, err := migrate.Status(ctx, connStr)
 	require.NoError(t, err)
-	require.Len(t, applied, 5)
+	require.Len(t, applied, 6)
 	for i, m := range applied {
 		require.Equal(t, int64(i+1), m.Version)
 		require.True(t, m.Applied)
 		require.False(t, m.AppliedAt.IsZero())
 	}
 	requireAppTables(t, db)
-	requireVersionRows(t, db, 6)
+	requireVersionRows(t, db, 7)
 }
 
 func TestStatusWithEmptyVersionTable(t *testing.T) {
@@ -155,7 +157,7 @@ func TestStatusWithEmptyVersionTable(t *testing.T) {
 
 	items, err := migrate.Status(ctx, connStr)
 	require.NoError(t, err)
-	require.Len(t, items, 5)
+	require.Len(t, items, 6)
 	for i, m := range items {
 		require.Equal(t, int64(i+1), m.Version)
 		require.False(t, m.Applied)
@@ -184,11 +186,11 @@ func TestConcurrentUpAppliesEachMigrationOnce(t *testing.T) {
 
 	for i := range instances {
 		require.NoError(t, errs[i])
-		require.Equal(t, int64(5), versions[i])
+		require.Equal(t, int64(6), versions[i])
 	}
 	db := openSQL(t, connStr)
 	requireAppTables(t, db)
-	requireVersionRows(t, db, 6)
+	requireVersionRows(t, db, 7)
 }
 
 func startServer(t *testing.T) string {
@@ -253,6 +255,25 @@ func TestMeetingsFileKeyIndexMigration(t *testing.T) {
 
 	_, err = migrate.Down(ctx, connStr)
 	require.NoError(t, err)
+	requireCount(t, db, indexQuery, 1)
+	_, err = migrate.Down(ctx, connStr)
+	require.NoError(t, err)
 	requireCount(t, db, indexQuery, 0)
+	requireCount(t, db, `SELECT count(*) FROM pg_tables WHERE tablename = 'processed_events'`, 1)
+}
+
+func TestCommandResultsMigration(t *testing.T) {
+	connStr := startServer(t)
+	ctx := t.Context()
+	_, err := migrate.Up(ctx, connStr)
+	require.NoError(t, err)
+	db := openSQL(t, connStr)
+	const columnsQuery = `SELECT count(*) FROM information_schema.columns
+		WHERE table_name = 'processed_events' AND column_name IN ('response', 'claimed_at')`
+	requireCount(t, db, columnsQuery, 2)
+
+	_, err = migrate.Down(ctx, connStr)
+	require.NoError(t, err)
+	requireCount(t, db, columnsQuery, 0)
 	requireCount(t, db, `SELECT count(*) FROM pg_tables WHERE tablename = 'processed_events'`, 1)
 }

@@ -248,6 +248,63 @@ func TestVKSendsRemainingPartsAfterOversizedConfirmation(t *testing.T) {
 	require.Equal(t, []string{"первая", "вторая"}, texts)
 }
 
+func TestVKRedeliveryUsesSameRandomIDs(t *testing.T) {
+	type sent struct{ text, randomID string }
+	var mu sync.Mutex
+	var sends []sent
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/messages.send" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		mu.Lock()
+		sends = append(sends, sent{r.FormValue("message"), r.FormValue("random_id")})
+		mu.Unlock()
+		_, _ = io.WriteString(w, `{"response":42}`)
+	}))
+	defer srv.Close()
+	bot := vk.New(handler(func(context.Context, command.Request) command.Response {
+		return command.Response{Parts: []string{"первая", "вторая"}}
+	}), vk.Options{
+		Token: "local", Secret: "valid", BaseURL: srv.URL, Client: srv.Client(), CommandTimeout: time.Second,
+	})
+	for _, eventID := range []string{"event-77", "event-77", "event-78"} {
+		payload := `{"type":"message_new","secret":"valid","event_id":"` + eventID + `",
+			"object":{"message":{"from_id":123,"peer_id":123,"text":"help"}}}`
+		rec := callback(t, bot, payload)
+		require.Equal(t, http.StatusOK, rec.Code)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, sends, 6)
+	require.Equal(t, []string{"первая", "вторая", "первая", "вторая", "первая", "вторая"}, []string{
+		sends[0].text, sends[1].text, sends[2].text, sends[3].text, sends[4].text, sends[5].text,
+	})
+	require.Equal(t, sends[0].randomID, sends[2].randomID)
+	require.Equal(t, sends[1].randomID, sends[3].randomID)
+	require.NotEqual(t, sends[0].randomID, sends[1].randomID)
+	require.NotEqual(t, sends[0].randomID, sends[4].randomID)
+}
+
+func TestVKPendingReservationRequestsRetry(t *testing.T) {
+	bot := vk.New(handler(func(context.Context, command.Request) command.Response {
+		return command.Response{RetryLater: true}
+	}), vk.Options{Secret: "valid", CommandTimeout: time.Second})
+	rec := callback(t, bot, `{"type":"message_new","secret":"valid","event_id":"e1",
+		"object":{"message":{"from_id":5,"peer_id":5,"text":"help"}}}`)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+}
+
+func TestVKEmptyReplyAcknowledgesEvent(t *testing.T) {
+	bot := vk.New(handler(func(context.Context, command.Request) command.Response {
+		return command.Response{}
+	}), vk.Options{Secret: "valid", CommandTimeout: time.Second})
+	rec := callback(t, bot, `{"type":"message_new","secret":"valid","event_id":"e1",
+		"object":{"message":{"from_id":5,"peer_id":5,"text":"help"}}}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "ok", rec.Body.String())
+}
+
 func TestVKShutdownCancelsSend(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

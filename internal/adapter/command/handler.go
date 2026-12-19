@@ -7,10 +7,18 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"time"
 
 	"keepquick/internal/domain"
 	"keepquick/internal/usecase"
 )
+
+const commandSaveTimeout = 5 * time.Second
+
+// DeliveryLease задаёт срок резервирования команды, покрывающий её выполнение и сохранение ответа.
+func DeliveryLease(commandTimeout time.Duration) time.Duration {
+	return commandTimeout + commandSaveTimeout
+}
 
 // Attachment описывает полученное от платформы вложение. Поток открывается при первом чтении.
 type Attachment struct {
@@ -32,6 +40,8 @@ type Request struct {
 type Response struct {
 	Parts []string
 	File  *File
+	// RetryLater просит транспорт ответить ошибкой, чтобы платформа повторила доставку позже.
+	RetryLater bool
 }
 
 // File содержит имя и полное содержимое текстового документа.
@@ -129,7 +139,7 @@ func (h *Handler) Handle(ctx context.Context, req Request) Response {
 }
 
 func (h *Handler) vkCommand(ctx context.Context, req Request, owner int64, name, arg string) Response {
-	admitted, claimErr := h.opts.Delivery.Admit(ctx, owner, req.SourceEventID)
+	claim, claimErr := h.opts.Delivery.Begin(ctx, owner, req.SourceEventID)
 	if claimErr != nil {
 		return h.failure(req, "command reservation")
 	}
@@ -140,13 +150,51 @@ func (h *Handler) vkCommand(ctx context.Context, req Request, owner int64, name,
 			"event_id",
 			req.SourceEventID,
 			"admitted",
-			admitted,
+			claim.Admitted,
+			"replayed",
+			claim.Reply != nil,
 		)
 	}
-	if !admitted {
-		return Response{}
+	if claim.Reply != nil {
+		return storedResponse(*claim.Reply)
 	}
-	return h.dispatch(ctx, req, owner, name, arg)
+	if !claim.Admitted {
+		if h.opts.Logger != nil {
+			h.opts.Logger.DebugContext(ctx, "command delivery held", "event_id", req.SourceEventID)
+		}
+		return Response{RetryLater: true}
+	}
+	response := h.dispatch(ctx, req, owner, name, arg)
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commandSaveTimeout)
+	defer cancel()
+	if err := h.opts.Delivery.Complete(saveCtx, owner, req.SourceEventID, storedReply(response)); err != nil &&
+		h.opts.Logger != nil {
+		h.opts.Logger.WarnContext(
+			ctx,
+			"command result save failed",
+			"event_id",
+			req.SourceEventID,
+			"error",
+			err,
+		)
+	}
+	return response
+}
+
+func storedReply(response Response) usecase.CommandReply {
+	reply := usecase.CommandReply{Parts: response.Parts}
+	if response.File != nil {
+		reply.File = &usecase.CommandFile{Name: response.File.Name, Text: response.File.Text}
+	}
+	return reply
+}
+
+func storedResponse(reply usecase.CommandReply) Response {
+	response := Response{Parts: reply.Parts}
+	if reply.File != nil {
+		response.File = &File{Name: reply.File.Name, Text: reply.File.Text}
+	}
+	return response
 }
 
 func (h *Handler) dispatch(ctx context.Context, req Request, owner int64, name, arg string) Response {

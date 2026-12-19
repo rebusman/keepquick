@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -130,6 +131,12 @@ func readEvent(body io.Reader) (event, bool) {
 	return e, true
 }
 
+// pendingEventError помечает событие, резервирование которого ещё не завершено:
+// транспорту следует ответить ошибкой, чтобы платформа повторила доставку позже.
+type pendingEventError struct{}
+
+func (pendingEventError) Error() string { return "event reservation is not finished" }
+
 func (b *Bot) handleMessage(ctx context.Context, e event) int {
 	msg := e.Object.Message
 	if msg.FromID <= 0 {
@@ -141,7 +148,11 @@ func (b *Bot) handleMessage(ctx context.Context, e event) int {
 		}
 		return http.StatusOK
 	}
-	if err := b.handle(ctx, e); err != nil && b.opts.Logger != nil {
+	err := b.handle(ctx, e)
+	if _, pending := errors.AsType[pendingEventError](err); pending {
+		return http.StatusServiceUnavailable
+	}
+	if err != nil && b.opts.Logger != nil {
 		b.opts.Logger.WarnContext(
 			ctx,
 			"VK reply delivery failed",
@@ -168,12 +179,15 @@ func (b *Bot) handle(ctx context.Context, e event) error {
 		Platform: domain.PlatformVK, ExternalID: from, Text: msg.Text, TextLimit: textLimit,
 		SourceEventID: e.ID, Attachment: file,
 	})
+	if response.RetryLater {
+		return pendingEventError{}
+	}
 	if len(response.Parts) == 0 && response.File == nil {
 		return nil
 	}
 	sendCtx, sendCancel := context.WithTimeout(ctx, b.opts.SendTimeout)
 	defer sendCancel()
-	return b.send(sendCtx, from, response)
+	return b.sendReply(sendCtx, from, e.ID, response)
 }
 
 func (b *Bot) firstAttachment(attachments []attachment) *command.Attachment {

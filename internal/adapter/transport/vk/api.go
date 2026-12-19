@@ -3,6 +3,7 @@ package vk
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,8 @@ import (
 	"keepquick/internal/adapter/transport"
 )
 
+const randomIDHeadroom = 1 << 30
+
 // Send доставляет готовый ответ внешнему идентификатору пользователя без повторов поверх обычной
 // отправки.
 func (b *Bot) Send(ctx context.Context, externalID string, response command.Response) error {
@@ -28,10 +31,31 @@ func (b *Bot) send(ctx context.Context, recipient string, response command.Respo
 		return err
 	}
 	next := base
-	var oversized error
-	for _, part := range response.Parts {
-		err = b.sendMessage(ctx, recipient, next, "message", part)
+	return b.deliver(ctx, recipient, response, func(_ int, _ string) uint32 {
+		id := next
 		next++
+		return id
+	})
+}
+
+func (b *Bot) sendReply(ctx context.Context, recipient, eventID string, response command.Response) error {
+	if eventID == "" {
+		return b.send(ctx, recipient, response)
+	}
+	return b.deliver(ctx, recipient, response, func(index int, content string) uint32 {
+		return replyRandomID(recipient, eventID, strconv.Itoa(index)+"\x00"+content)
+	})
+}
+
+func (b *Bot) deliver(
+	ctx context.Context,
+	recipient string,
+	response command.Response,
+	randomID func(index int, content string) uint32,
+) error {
+	var oversized error
+	for index, part := range response.Parts {
+		err := b.sendMessage(ctx, recipient, randomID(index, "message\x00"+part), "message", part)
 		if errors.Is(err, transport.ErrResponseTooLarge) {
 			oversized = err
 			continue
@@ -47,19 +71,28 @@ func (b *Bot) send(ctx context.Context, recipient string, response command.Respo
 	if err != nil {
 		return err
 	}
-	if err = b.sendMessage(ctx, recipient, next, "attachment", ref); err != nil {
+	content := "file\x00" + response.File.Name + "\x00" + response.File.Text
+	if err = b.sendMessage(ctx, recipient, randomID(len(response.Parts), content), "attachment", ref); err != nil {
 		return err
 	}
 	return oversized
 }
 
 func newRandomID() (uint32, error) {
-	const headroom = 1 << 30
 	var bits [4]byte
 	if _, err := rand.Read(bits[:]); err != nil {
 		return 0, fmt.Errorf("VK message ID: %w", err)
 	}
-	return max(binary.BigEndian.Uint32(bits[:])%headroom, 1), nil
+	return boundedRandomID(binary.BigEndian.Uint32(bits[:])), nil
+}
+
+func replyRandomID(recipient, eventID, content string) uint32 {
+	sum := sha256.Sum256([]byte(recipient + "\x00" + eventID + "\x00" + content))
+	return boundedRandomID(binary.BigEndian.Uint32(sum[:4]))
+}
+
+func boundedRandomID(value uint32) uint32 {
+	return max(value%randomIDHeadroom, 1)
 }
 
 func (b *Bot) sendMessage(ctx context.Context, recipient string, randomID uint32, field, value string) error {

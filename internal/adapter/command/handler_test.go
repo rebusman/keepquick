@@ -382,20 +382,55 @@ func TestFindChatReplies(t *testing.T) {
 	require.Contains(t, call(t, h, "find релиз"), "Не удалось выполнить команду")
 }
 
-type commandRegistry struct {
-	accepted bool
-	failure  error
+type commandEvent struct {
+	owner   int64
+	eventID string
 }
 
-func (r *commandRegistry) ClaimCommand(_ context.Context, owner int64, eventID string) (bool, error) {
+type commandRegistry struct {
+	replies map[commandEvent]usecase.CommandReply
+	pending map[commandEvent]bool
+	lease   time.Duration
+	failure error
+}
+
+func (r *commandRegistry) ClaimCommand(
+	_ context.Context,
+	owner int64,
+	eventID string,
+	lease time.Duration,
+) (usecase.CommandClaim, error) {
+	r.lease = lease
 	if r.failure != nil {
-		return false, r.failure
+		return usecase.CommandClaim{}, r.failure
 	}
-	if owner != 17 || eventID != "21" || r.accepted {
-		return false, nil
+	key := commandEvent{owner: owner, eventID: eventID}
+	if reply, ok := r.replies[key]; ok {
+		return usecase.CommandClaim{Reply: &reply}, nil
 	}
-	r.accepted = true
-	return true, nil
+	if r.pending[key] {
+		return usecase.CommandClaim{}, nil
+	}
+	if r.pending == nil {
+		r.pending = map[commandEvent]bool{}
+	}
+	r.pending[key] = true
+	return usecase.CommandClaim{Admitted: true}, nil
+}
+
+func (r *commandRegistry) CompleteCommand(
+	_ context.Context,
+	owner int64,
+	eventID string,
+	reply usecase.CommandReply,
+) error {
+	if r.replies == nil {
+		r.replies = map[commandEvent]usecase.CommandReply{}
+	}
+	key := commandEvent{owner: owner, eventID: eventID}
+	r.replies[key] = reply
+	delete(r.pending, key)
+	return nil
 }
 
 func TestVKCommandReservation(t *testing.T) {
@@ -408,16 +443,41 @@ func TestVKCommandReservation(t *testing.T) {
 		fake,
 		fake,
 		fake,
-		command.Options{Delivery: usecase.NewCommandDelivery(registry)},
+		command.Options{Delivery: usecase.NewCommandDelivery(registry, usecase.WithCommandLease(time.Minute))},
 	)
 	require.Contains(t, call(t, h, "chat question"), "Не удалось выполнить команду")
 	require.Empty(t, fake.chatQuestion)
+	require.Equal(t, time.Minute, registry.lease)
+	fake.chatAnswer = usecase.ChatAnswer{Answer: "Ответ по материалам"}
 	registry.failure = nil
-	call(t, h, "chat question")
+	first := call(t, h, "chat question")
+	require.Contains(t, first, "Ответ по материалам")
 	require.Equal(t, "question", fake.chatQuestion)
 	fake.chatQuestion = ""
-	require.Empty(t, call(t, h, "chat question"))
-	require.Empty(t, fake.chatQuestion)
+	require.Equal(t, first, call(t, h, "chat question"))
+	require.Empty(t, fake.chatQuestion, "redelivery must not execute the command again")
 	call(t, h, "load sample.ogg")
 	require.Equal(t, "sample.ogg", fake.sample)
+}
+
+func TestVKCommandHeldReservationRetriesLater(t *testing.T) {
+	registry := &commandRegistry{
+		pending: map[commandEvent]bool{{owner: 17, eventID: "21"}: true},
+	}
+	fake := &commands{}
+	h := command.New(
+		fake,
+		fake,
+		fake,
+		fake,
+		fake,
+		fake,
+		command.Options{Delivery: usecase.NewCommandDelivery(registry)},
+	)
+	reply := h.Handle(t.Context(), command.Request{
+		Platform: domain.PlatformVK, ExternalID: "12", Text: "help", SourceEventID: "21",
+	})
+	require.True(t, reply.RetryLater, "held reservation must ask the platform to retry")
+	require.Empty(t, reply.Parts)
+	require.Nil(t, reply.File)
 }

@@ -27,23 +27,79 @@ func (p *ProcessedEventsPurge) Purge(ctx context.Context) (int64, error) {
 	return n, nil
 }
 
-// CommandDelivery допускает повторно доставленные команды без идентификатора.
-// Для загрузок проверка выполняется отдельно, в сценарии приёма.
-type CommandDelivery struct{ events CommandEvents }
+const defaultCommandLease = 30 * time.Second
 
-// NewCommandDelivery собирает сценарий допуска обычной команды VK.
-func NewCommandDelivery(events CommandEvents) *CommandDelivery {
-	return &CommandDelivery{events: events}
+// CommandReply — сохранённый ответ команды VK для повторной доставки.
+type CommandReply struct {
+	Parts []string     `json:"parts,omitempty"`
+	File  *CommandFile `json:"file,omitempty"`
 }
 
-// Admit возвращает false для уже зарезервированной команды.
-func (c *CommandDelivery) Admit(ctx context.Context, owner int64, eventID string) (bool, error) {
+// CommandFile — текстовый файл в ответе команды.
+type CommandFile struct {
+	Name string `json:"name"`
+	Text string `json:"text"`
+}
+
+// CommandClaim — результат резервирования события команды.
+// Admitted означает, что команду нужно выполнить; Reply задан для уже сохранённого ответа.
+type CommandClaim struct {
+	Admitted bool
+	Reply    *CommandReply
+}
+
+// CommandDelivery выполняет обычную команду VK один раз на event_id и сохраняет ответ
+// для повторной доставки. Для загрузок проверка выполняется отдельно, в сценарии приёма.
+type CommandDelivery struct {
+	events CommandEvents
+	lease  time.Duration
+}
+
+// CommandDeliveryOption настраивает сценарий допуска команд.
+type CommandDeliveryOption func(*CommandDelivery)
+
+// WithCommandLease задаёт срок резервирования незавершённой команды до повторного выполнения.
+func WithCommandLease(lease time.Duration) CommandDeliveryOption {
+	return func(c *CommandDelivery) {
+		if lease > 0 {
+			c.lease = lease
+		}
+	}
+}
+
+// NewCommandDelivery собирает сценарий допуска обычной команды VK.
+func NewCommandDelivery(events CommandEvents, opts ...CommandDeliveryOption) *CommandDelivery {
+	delivery := &CommandDelivery{events: events, lease: defaultCommandLease}
+	for _, opt := range opts {
+		opt(delivery)
+	}
+	return delivery
+}
+
+// Begin резервирует событие команды или возвращает уже сохранённый ответ.
+func (c *CommandDelivery) Begin(ctx context.Context, owner int64, eventID string) (CommandClaim, error) {
 	if eventID == "" {
-		return true, nil
+		return CommandClaim{Admitted: true}, nil
 	}
-	ok, err := c.events.ClaimCommand(ctx, owner, eventID)
+	claim, err := c.events.ClaimCommand(ctx, owner, eventID, c.lease)
 	if err != nil {
-		return false, fmt.Errorf("claim command: %w", err)
+		return CommandClaim{}, fmt.Errorf("claim command: %w", err)
 	}
-	return ok, nil
+	return claim, nil
+}
+
+// Complete сохраняет ответ выполненной команды для повторной доставки.
+func (c *CommandDelivery) Complete(
+	ctx context.Context,
+	owner int64,
+	eventID string,
+	reply CommandReply,
+) error {
+	if eventID == "" {
+		return nil
+	}
+	if err := c.events.CompleteCommand(ctx, owner, eventID, reply); err != nil {
+		return fmt.Errorf("complete command: %w", err)
+	}
+	return nil
 }

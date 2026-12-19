@@ -268,7 +268,10 @@ type ProcessedEventPurger interface {
 	PurgeProcessedEvents(ctx context.Context, before time.Time) (int64, error)
 }
 
-// CommandEvents регистрирует команды для защиты от повторной обработки.
+// CommandEvents резервирует события команд и хранит их ответы для повторной доставки.
 type CommandEvents interface {
-	ClaimCommand(ctx context.Context, owner int64, eventID string) (bool, error)
+	// ClaimCommand резервирует событие на lease или возвращает сохранённый ответ.
+	ClaimCommand(ctx context.Context, owner int64, eventID string, lease time.Duration) (CommandClaim, error)
+	// CompleteCommand сохраняет ответ выполненной команды вместе с event_id.
+	CompleteCommand(ctx context.Context, owner int64, eventID string, reply CommandReply) error
 }

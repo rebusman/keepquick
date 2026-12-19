@@ -52,15 +52,17 @@ func (s *blockedSpeech) Submit(ctx context.Context, ref domain.AudioRef) (usecas
 }
 
 type botReply struct {
-	owner, text, file string
+	owner, text, file, randomID string
 }
 
 type botAPI struct {
-	server    *httptest.Server
-	mu        sync.Mutex
-	replies   []botReply
-	uploaded  string
-	downloads atomic.Int32
+	server     *httptest.Server
+	mu         sync.Mutex
+	replies    []botReply
+	sentRandom map[string]bool
+	uploaded   string
+	downloads  atomic.Int32
+	failSend   atomic.Int32
 }
 
 func newBotAPI(t *testing.T) *botAPI {
@@ -94,6 +96,11 @@ func (a *botAPI) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *botAPI) saveMessage(w http.ResponseWriter, r *http.Request, endpoint string) {
+	if endpoint == "messages.send" && a.failSend.Load() > 0 {
+		a.failSend.Add(-1)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
 	if r.ParseForm() != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -105,9 +112,21 @@ func (a *botAPI) saveMessage(w http.ResponseWriter, r *http.Request, endpoint st
 		_, _ = io.WriteString(w, `{"ok":true}`)
 		return
 	}
-	reply := botReply{owner: r.Form.Get("peer_id"), text: r.Form.Get("message")}
+	randomID := r.Form.Get("random_id")
+	reply := botReply{owner: r.Form.Get("peer_id"), text: r.Form.Get("message"), randomID: randomID}
 	if r.Form.Get("attachment") == "doc-90_1" {
 		reply.file = a.uploaded
+	}
+	if randomID != "" {
+		if a.sentRandom == nil {
+			a.sentRandom = map[string]bool{}
+		}
+		key := reply.owner + "\x00" + randomID
+		if a.sentRandom[key] {
+			_, _ = io.WriteString(w, `{"response":1}`)
+			return
+		}
+		a.sentRandom[key] = true
 	}
 	a.replies = append(a.replies, reply)
 	_, _ = io.WriteString(w, `{"response":1}`)
@@ -388,23 +407,60 @@ func TestBotTransports(t *testing.T) {
 	require.Equal(t, 2, ownerCount)
 }
 
-func TestVKRedeliveryDoesNotReexecute(t *testing.T) {
+func TestVKRedeliveryReplaysStoredReply(t *testing.T) {
 	pool := startMigratedPool(t)
+	ctx := t.Context()
+	var owner int64
+	require.NoError(t, pool.QueryRow(ctx,
+		`INSERT INTO users (platform, external_id) VALUES ('vk', '77') RETURNING id`).Scan(&owner))
+	var meetingID int64
+	require.NoError(t, pool.QueryRow(ctx,
+		`INSERT INTO meetings (user_id, file_key, mime, size_bytes) VALUES ($1, 'replay-key', 'audio/ogg', 9)
+		 RETURNING id`, owner).Scan(&meetingID))
+
 	api := newBotAPI(t)
-	errs := make(chan error, 2)
-	for range 2 {
-		h, _, _ := botFixture(t, pool)
-		accept := vkInput(t, api, h)
-		go func() { errs <- accept(77, 12, "help", false) }()
-	}
-	for range 2 {
-		require.NoError(t, <-errs)
-	}
-	require.Len(t, api.repliesFor(77), 1)
 	h, _, _ := botFixture(t, pool)
 	accept := vkInput(t, api, h)
-	require.NoError(t, accept(77, 12, "help", false))
+	deleteCmd := fmt.Sprintf("delete %d", meetingID)
+	require.NoError(t, accept(77, 12, deleteCmd, false))
+	first := api.last(t, 77)
+	require.Contains(t, first.text, "удалена")
 	require.Len(t, api.repliesFor(77), 1)
-	require.NoError(t, accept(88, 12, "help", false))
+	require.NotEmpty(t, first.randomID)
+
+	h2, _, _ := botFixture(t, pool)
+	accept2 := vkInput(t, api, h2)
+	require.NoError(t, accept2(77, 12, deleteCmd, false))
+	require.Len(t, api.repliesFor(77), 1, "replayed reply is deduplicated by random_id")
+	require.Equal(t, first.randomID, api.last(t, 77).randomID)
+	// Повторное выполнение команды вернуло бы «Встреча #N не найдена»: текст «удалена»
+	// доказывает, что доставлен сохранённый ответ, а команда не выполнена заново.
+	require.Contains(t, api.last(t, 77).text, "удалена")
+
+	var meetings, cleanups int
+	require.NoError(t, pool.QueryRow(ctx,
+		`SELECT count(*) FROM meetings WHERE user_id = $1`, owner).Scan(&meetings))
+	require.NoError(t, pool.QueryRow(ctx,
+		`SELECT count(*) FROM file_cleanup_jobs WHERE meeting_id = $1`, meetingID).Scan(&cleanups))
+	require.Zero(t, meetings)
+	require.Equal(t, 1, cleanups, "redelivery must not queue the cleanup twice")
+
+	require.NoError(t, accept2(88, 12, "help", false))
 	require.Len(t, api.repliesFor(88), 1)
+}
+
+func TestVKRedeliveryAfterReplyFailure(t *testing.T) {
+	pool := startMigratedPool(t)
+	api := newBotAPI(t)
+	api.failSend.Store(1)
+	h, _, _ := botFixture(t, pool)
+	accept := vkInput(t, api, h)
+	require.NoError(t, accept(77, 21, "help", false))
+	require.Empty(t, api.repliesFor(77), "failed reply is not recorded")
+
+	require.NoError(t, accept(77, 21, "help", false))
+	replies := api.repliesFor(77)
+	require.Len(t, replies, 1)
+	require.Contains(t, replies[0].text, "get <id>")
+	require.NotEmpty(t, replies[0].randomID)
 }
