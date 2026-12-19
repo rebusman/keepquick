@@ -13,16 +13,20 @@ import (
 )
 
 const (
-	httpBadRequest      = 400
-	httpUnauthorized    = 401
-	httpForbidden       = 403
-	httpRequestTimeout  = 408
-	httpTooEarly        = 425
-	httpTooManyRequests = 429
-	httpServerError     = 500
+	httpBadRequest            = 400
+	httpUnauthorized          = 401
+	httpForbidden             = 403
+	httpRequestTimeout        = 408
+	httpRequestEntityTooLarge = 413
+	httpUnsupportedMediaType  = 415
+	httpUnprocessableEntity   = 422
+	httpTooEarly              = 425
+	httpTooManyRequests       = 429
+	httpServerError           = 500
 )
 
-// ClassifyHTTPError переводит код ответа провайдера и Retry-After в контракт очереди.
+// ClassifyHTTPError переводит код ответа провайдера и Retry-After в контракт очереди:
+// 413/415/422 — неверные входные данные, прочие 4xx — проблема конфигурации.
 func ClassifyHTTPError(status int, retryAfter string) error {
 	switch status {
 	case httpTooManyRequests:
@@ -31,6 +35,8 @@ func ClassifyHTTPError(status int, retryAfter string) error {
 		return ErrProviderTimeout
 	case httpUnauthorized, httpForbidden:
 		return ErrProviderAuth
+	case httpRequestEntityTooLarge, httpUnsupportedMediaType, httpUnprocessableEntity:
+		return ErrUnsupportedInput
 	default:
 		if status >= httpBadRequest && status < httpServerError && status != httpTooEarly {
 			return ErrProviderConfig

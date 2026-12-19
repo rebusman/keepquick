@@ -33,7 +33,7 @@ func TestProviderErrorContract(t *testing.T) {
 		{http.StatusRequestTimeout, "", usecase.ErrProviderTimeout},
 		{http.StatusGatewayTimeout, "", usecase.ErrUnavailable},
 		{http.StatusUnauthorized, "", usecase.ErrProviderAuth},
-		{http.StatusUnsupportedMediaType, "", usecase.ErrProviderConfig},
+		{http.StatusUnsupportedMediaType, "", usecase.ErrUnsupportedInput},
 		{http.StatusBadGateway, "", usecase.ErrUnavailable},
 		{http.StatusOK, "broken JSON", usecase.ErrInvalidResponse},
 	}
