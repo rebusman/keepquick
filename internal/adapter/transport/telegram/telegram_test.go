@@ -529,6 +529,57 @@ func TestTelegramOversizedUpdate(t *testing.T) {
 	})
 }
 
+func TestTelegramRecoversBatchDuringContinuousStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		defer cancel()
+		const item = `{"update_id":%d,"message":{"from":{"id":%d},"chat":{"type":"private"},"text":"help"}}`
+		var mu sync.Mutex
+		var limits []int
+		var nextID int64
+		var shrinkPhase atomic.Bool
+		shrinkPhase.Store(true)
+		client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			limit, _ := strconv.Atoi(req.FormValue("limit"))
+			mu.Lock()
+			limits = append(limits, limit)
+			mu.Unlock()
+			if shrinkPhase.Load() && limit > 1 {
+				return updatesResponse(
+					`{"update_id":9,"message":{"text":"` + strings.Repeat("x", 2000) + `"}}`), nil
+			}
+			shrinkPhase.Store(false)
+			if limit >= 4 {
+				cancel()
+				return updatesResponse(), nil
+			}
+			var items []string
+			for range limit {
+				items = append(items, fmt.Sprintf(item, nextID+1, nextID+1))
+				nextID++
+			}
+			return updatesResponse(items...), nil
+		})}
+		var commands atomic.Int32
+		bot := telegram.New(handler(func(context.Context, command.Request) command.Response {
+			commands.Add(1)
+			return command.Response{}
+		}), telegram.Options{
+			Token: "token", Client: client, CommandTimeout: time.Second, MaxResponseBytes: 600,
+		})
+		bot.Run(ctx)
+		mu.Lock()
+		defer mu.Unlock()
+		lastOne := slices.Index(limits, 1)
+		require.NotEqual(t, -1, lastOne, "batch must shrink down to one update")
+		tail := limits[lastOne:]
+		require.Contains(t, tail, 2, "full batches must grow the limit from one update")
+		require.GreaterOrEqual(t, slices.Max(tail), 4,
+			"full batches must recover the batch size without a pause in the stream")
+		require.EqualValues(t, commands.Load(), nextID, "each served update must be processed exactly once")
+	})
+}
+
 func TestTelegramResumesAfterLimitIncrease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const item = `{"update_id":42,"message":{"from":{"id":7},"chat":{"type":"private"},"text":"help"}}`

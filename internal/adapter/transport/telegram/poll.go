@@ -19,6 +19,11 @@ const (
 	pollInterval  = time.Second
 	updateLimit   = 100
 	parallelUsers = 8
+
+	// batchGrowthFactor — шаг роста пачки после серии успешных полных опросов.
+	batchGrowthFactor = 2
+	// growthHold — число подряд полных пачек перед следующим увеличением размера.
+	growthHold = 2
 )
 
 type pendingUpdate struct {
@@ -33,12 +38,13 @@ type pollResult struct {
 
 // pollQueue принадлежит циклу опроса.
 type pollQueue struct {
-	limit     int
-	pending   []*pendingUpdate
-	known     map[int64]struct{}
-	active    map[int64]struct{}
-	completed chan *pendingUpdate
-	workers   sync.WaitGroup
+	limit       int
+	fullBatches int
+	pending     []*pendingUpdate
+	known       map[int64]struct{}
+	active      map[int64]struct{}
+	completed   chan *pendingUpdate
+	workers     sync.WaitGroup
 }
 
 // Run читает обновления и ждёт обработчики при отмене.
@@ -80,6 +86,7 @@ func (q *pollQueue) pollFailed(ctx context.Context, bot *Bot, offset int64, limi
 		if limit > len(q.pending)+1 {
 			q.limit = limit
 			q.limit /= 2
+			q.fullBatches = 0
 			if bot.opts.Logger != nil {
 				bot.opts.Logger.DebugContext(ctx, "reducing Telegram batch",
 					"offset", offset, "limit", q.limit, "max_response_bytes", bot.opts.MaxResponseBytes)
@@ -106,8 +113,18 @@ func (q *pollQueue) pollSucceeded(ctx context.Context, bot *Bot, limit, count in
 	if limit < updateLimit && bot.opts.Logger != nil {
 		bot.opts.Logger.DebugContext(ctx, "Telegram batch received", "limit", limit, "count", count)
 	}
-	if count < limit {
+	switch {
+	case count < limit:
 		q.limit = updateLimit
+		q.fullBatches = 0
+	case count == limit:
+		// Полная пачка означает непрерывный поток: после серии полных пачек
+		// постепенно возвращаем размер, не дожидаясь паузы в сообщениях.
+		q.fullBatches++
+		if q.fullBatches >= growthHold {
+			q.limit = min(updateLimit, q.limit*batchGrowthFactor)
+			q.fullBatches = 0
+		}
 	}
 }
 
