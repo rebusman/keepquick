@@ -15,7 +15,8 @@ import (
 
 const commandSaveTimeout = 5 * time.Second
 
-// DeliveryLease задаёт срок резервирования команды, покрывающий её выполнение и сохранение ответа.
+// DeliveryLease задаёт срок резервирования команды, покрывающий полный бюджет её выполнения
+// и сохранение ответа.
 func DeliveryLease(commandTimeout time.Duration) time.Duration {
 	return commandTimeout + commandSaveTimeout
 }

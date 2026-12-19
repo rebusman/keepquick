@@ -138,10 +138,10 @@ func runApp(ctx context.Context, logger *slog.Logger, logOutput io.Writer) error
 
 	m := metrics.New()
 	notify := notifier.New(logger)
-	handler, jobs, cleanup, recovery, stats := assemble(cfg, bots, providers, pool, logger, m, notify)
 	bots.MaxResponseBytes = cfg.MaxResponseBytes
-	logger.DebugContext(ctx, "response limits configured", "max_response_bytes", cfg.MaxResponseBytes)
 	bots.CommandBudget = bots.CommandTimeout + bots.DownloadTimeout + cfg.LLMChatTimeout
+	handler, jobs, cleanup, recovery, stats := assemble(cfg, bots, providers, pool, logger, m, notify)
+	logger.DebugContext(ctx, "response limits configured", "max_response_bytes", cfg.MaxResponseBytes)
 	diagnostics := &diagnosticsRuntime{
 		addr: cfg.OpsAddr,
 		opts: httpserver.Options{
@@ -219,7 +219,7 @@ func assemble(
 	chats := usecase.NewChatUseCase(reader, reader, llm, postgres.NewChatRepository(pool, bots.DBTimeout),
 		cfg.LLMContextChars, cfg.LLMChatTimeout, usecase.WithChatLogger(logger))
 	events := postgres.NewProcessedEventRepository(pool)
-	delivery := usecase.NewCommandDelivery(events, usecase.WithCommandLease(command.DeliveryLease(bots.CommandTimeout)))
+	delivery := usecase.NewCommandDelivery(events, usecase.WithCommandLease(command.DeliveryLease(commandBudget(bots))))
 	handler := command.New(users, uploads, queries, search, chats, manager, command.Options{
 		Delivery: delivery,
 		Formats:  cfg.UploadFormats, MaxBytes: cfg.MaxFileSizeBytes, Logger: logger,
