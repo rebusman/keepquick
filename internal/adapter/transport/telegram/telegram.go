@@ -214,6 +214,7 @@ func (b *Bot) send(ctx context.Context, recipient string, response command.Respo
 
 func (b *Bot) deliver(ctx context.Context, retry bool, remaining *int, send func(context.Context) error) error {
 	var lastErr error
+	backoff := time.Second
 	for ctx.Err() == nil {
 		if retry {
 			if *remaining <= 0 {
@@ -235,7 +236,9 @@ func (b *Bot) deliver(ctx context.Context, retry bool, remaining *int, send func
 		if *remaining == 0 {
 			return fmt.Errorf("telegram delivery: gave up after %d attempts: %w", maxDeliveryAttempts, err)
 		}
-		waitToRetry(ctx, err)
+		// Задержка удваивается после каждой неудачи; Retry-After от Telegram — нижняя граница.
+		waitToRetry(ctx, max(retryDelay(err), backoff))
+		backoff *= 2
 	}
 	return fmt.Errorf("telegram delivery: %w", errors.Join(ctx.Err(), lastErr))
 }
@@ -267,8 +270,8 @@ func retryDelay(err error) time.Duration {
 	return time.Second
 }
 
-func waitToRetry(ctx context.Context, err error) {
-	timer := time.NewTimer(retryDelay(err))
+func waitToRetry(ctx context.Context, delay time.Duration) {
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():

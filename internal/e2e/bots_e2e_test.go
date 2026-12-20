@@ -454,10 +454,15 @@ func TestVKRedeliveryAfterReplyFailure(t *testing.T) {
 	api := newBotAPI(t)
 	api.failSend.Store(1)
 	h, _, _ := botFixture(t, pool)
-	accept := vkInput(t, api, h)
-	require.NoError(t, accept(77, 21, "help", false))
+	bot := vkBot(t, api, h)
+	rec := httptest.NewRecorder()
+	bot.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/vk/callback",
+		strings.NewReader(`{"type":"message_new","secret":"secret","event_id":"21",
+			"object":{"message":{"from_id":77,"peer_id":77,"text":"help"}}}`)))
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, "transient send failure must not acknowledge the event")
 	require.Empty(t, api.repliesFor(77), "failed reply is not recorded")
 
+	accept := vkInput(t, api, h)
 	require.NoError(t, accept(77, 21, "help", false))
 	replies := api.repliesFor(77)
 	require.Len(t, replies, 1)

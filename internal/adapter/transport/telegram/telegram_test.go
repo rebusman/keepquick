@@ -859,8 +859,8 @@ type deliveryCase struct {
 
 func TestTelegramBoundsDeliveryRetries(t *testing.T) {
 	for _, test := range []deliveryCase{
-		{"multipart", http.StatusServiceUnavailable, `{"ok":false,"error_code":503}`, 5, 3 * time.Second},
-		{"attempt limit", http.StatusServiceUnavailable, `{"ok":false,"error_code":503}`, 5, 4 * time.Second},
+		{"multipart", http.StatusServiceUnavailable, `{"ok":false,"error_code":503}`, 5, 7 * time.Second},
+		{"attempt limit", http.StatusServiceUnavailable, `{"ok":false,"error_code":503}`, 5, 15 * time.Second},
 		{"deadline", http.StatusTooManyRequests,
 			`{"ok":false,"error_code":429,"parameters":{"retry_after":50}}`, 3, 100 * time.Second},
 	} {

@@ -21,6 +21,7 @@ import (
 	"keepquick/internal/adapter/transport"
 	"keepquick/internal/adapter/transport/vk"
 	"keepquick/internal/domain"
+	"keepquick/internal/usecase"
 )
 
 type handler func(context.Context, command.Request) command.Response
@@ -151,7 +152,7 @@ func TestVKAttachmentsAndReplies(t *testing.T) {
 	}
 }
 
-func TestVKAcknowledgesExecutedEventOnDeliveryFailure(t *testing.T) {
+func TestVKRequestsRetryOnTransientDeliveryFailure(t *testing.T) {
 	var sends atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		sends.Add(1)
@@ -169,9 +170,80 @@ func TestVKAcknowledgesExecutedEventOnDeliveryFailure(t *testing.T) {
 	})
 	rec := callback(t, bot, `{"type":"message_new","secret":"valid","event_id":"e1",
 		"object":{"message":{"from_id":5,"peer_id":5,"text":"help"}}}`)
-	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	require.EqualValues(t, 1, commands.Load())
 	require.EqualValues(t, 1, sends.Load(), "reply must be sent despite the command timeout")
+}
+
+func TestVKDeliveryFailureStatus(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+		want   int
+	}{
+		{"server error", http.StatusInternalServerError, "", http.StatusServiceUnavailable},
+		{"http rate limit", http.StatusTooManyRequests, "", http.StatusServiceUnavailable},
+		{"http request timeout", http.StatusRequestTimeout, "", http.StatusServiceUnavailable},
+		{"api too many requests", http.StatusOK, `{"error":{"error_code":6}}`, http.StatusServiceUnavailable},
+		{"http forbidden", http.StatusForbidden, "", http.StatusOK},
+		{"api permission denied", http.StatusOK, `{"error":{"error_code":7}}`, http.StatusOK},
+		{"api bad param", http.StatusOK, `{"error":{"error_code":100}}`, http.StatusOK},
+		{"api blocked user", http.StatusOK, `{"error":{"error_code":901}}`, http.StatusOK},
+		{"api user privacy", http.StatusOK, `{"error":{"error_code":902}}`, http.StatusOK},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(test.status)
+				_, _ = io.WriteString(w, test.body)
+			}))
+			defer srv.Close()
+			bot := vk.New(handler(func(context.Context, command.Request) command.Response {
+				return command.Response{Parts: []string{"ответ"}}
+			}), vk.Options{
+				Token: "local", Secret: "valid", BaseURL: srv.URL, Client: srv.Client(), CommandTimeout: time.Second,
+			})
+			rec := callback(t, bot, `{"type":"message_new","secret":"valid","event_id":"e1",
+				"object":{"message":{"from_id":5,"peer_id":5,"text":"help"}}}`)
+			require.Equal(t, test.want, rec.Code)
+		})
+	}
+}
+
+func TestVKRequestsRetryOnRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "/moved")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	client := srv.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	bot := vk.New(handler(func(context.Context, command.Request) command.Response {
+		return command.Response{Parts: []string{"ответ"}}
+	}), vk.Options{
+		Token: "local", Secret: "valid", BaseURL: srv.URL, Client: client, CommandTimeout: time.Second,
+	})
+	rec := callback(t, bot, `{"type":"message_new","secret":"valid","event_id":"e1",
+		"object":{"message":{"from_id":5,"peer_id":5,"text":"help"}}}`)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code,
+		"temporary redirect must ask VK to retry, not ack the event")
+}
+
+func TestVKAcknowledgesOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, strings.Repeat("x", 200))
+	}))
+	defer srv.Close()
+	bot := vk.New(handler(func(context.Context, command.Request) command.Response {
+		return command.Response{Parts: []string{"ответ"}}
+	}), vk.Options{
+		Token: "local", Secret: "valid", BaseURL: srv.URL, Client: srv.Client(),
+		CommandTimeout: time.Second, MaxResponseBytes: 64,
+	})
+	rec := callback(t, bot, `{"type":"message_new","secret":"valid","event_id":"e1",
+		"object":{"message":{"from_id":5,"peer_id":5,"text":"help"}}}`)
+	require.Equal(t, http.StatusOK, rec.Code,
+		"oversized response is permanent: retrying cannot shrink it")
 }
 
 func TestVKSendNotification(t *testing.T) {
@@ -303,6 +375,68 @@ func TestVKEmptyReplyAcknowledgesEvent(t *testing.T) {
 		"object":{"message":{"from_id":5,"peer_id":5,"text":"help"}}}`)
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, "ok", rec.Body.String())
+}
+
+type replayUsers struct{}
+
+func (replayUsers) RegisterUser(context.Context, domain.Platform, string) (domain.User, error) {
+	return domain.User{ID: 17}, nil
+}
+
+type replayEvents struct {
+	admissions int
+	reply      *usecase.CommandReply
+}
+
+func (e *replayEvents) ClaimCommand(
+	_ context.Context,
+	_ int64,
+	_ string,
+	_ time.Duration,
+) (usecase.CommandClaim, error) {
+	if e.reply != nil {
+		return usecase.CommandClaim{Reply: e.reply}, nil
+	}
+	e.admissions++
+	return usecase.CommandClaim{Admitted: true}, nil
+}
+
+func (e *replayEvents) CompleteCommand(_ context.Context, _ int64, _ string, reply usecase.CommandReply) error {
+	e.reply = &reply
+	return nil
+}
+
+func TestVKRedeliveryAfterSendFailureReplaysSavedReply(t *testing.T) {
+	var mu sync.Mutex
+	var randomIDs []string
+	fail := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		randomIDs = append(randomIDs, r.FormValue("random_id"))
+		if fail {
+			fail = false
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, `{"response":42}`)
+	}))
+	defer srv.Close()
+	events := &replayEvents{}
+	bot := vk.New(command.New(replayUsers{}, nil, nil, nil, nil, nil, command.Options{
+		Delivery: usecase.NewCommandDelivery(events),
+	}), vk.Options{
+		Token: "local", Secret: "valid", BaseURL: srv.URL, Client: srv.Client(), CommandTimeout: time.Second,
+	})
+	payload := `{"type":"message_new","secret":"valid","event_id":"e1",
+		"object":{"message":{"from_id":5,"peer_id":5,"text":"help"}}}`
+	require.Equal(t, http.StatusServiceUnavailable, callback(t, bot, payload).Code)
+	require.Equal(t, http.StatusOK, callback(t, bot, payload).Code)
+	require.Equal(t, 1, events.admissions, "redelivery must replay the saved reply, not re-run the command")
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, randomIDs, 2)
+	require.Equal(t, randomIDs[0], randomIDs[1], "redelivery must reuse random_id so VK deduplicates the reply")
 }
 
 func TestVKShutdownCancelsSend(t *testing.T) {

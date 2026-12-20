@@ -152,17 +152,53 @@ func (b *Bot) handleMessage(ctx context.Context, e event) int {
 	if _, pending := errors.AsType[pendingEventError](err); pending {
 		return http.StatusServiceUnavailable
 	}
-	if err != nil && b.opts.Logger != nil {
-		b.opts.Logger.WarnContext(
-			ctx,
-			"VK reply delivery failed",
-			"event_id",
-			e.ID,
-			"error_code",
-			"transport_failed",
-		)
+	if err != nil {
+		if b.opts.Logger != nil {
+			b.opts.Logger.WarnContext(
+				ctx,
+				"VK reply delivery failed",
+				"event_id",
+				e.ID,
+				"error_code",
+				"transport_failed",
+			)
+		}
+		// Временный сбой не подтверждаем: VK повторит событие, и сохранённый ответ уйдёт заново.
+		if !permanentDeliveryError(err) {
+			return http.StatusServiceUnavailable
+		}
 	}
 	return http.StatusOK
+}
+
+// Постоянные коды ошибок VK API: повторная доставка их не исправит.
+const (
+	vkErrPermission  = 7   // действие запрещено
+	vkErrParam       = 100 // неверный параметр запроса
+	vkErrBlockedUser = 901 // пользователь не принимает сообщения
+	vkErrUserPrivacy = 902 // настройки приватности запрещают отправку
+)
+
+// permanentDeliveryError отличает отказы доставки, которые повторная доставка не исправит:
+// постоянные коды VK API и HTTP-статусы клиента, кроме таймаута и лимита запросов.
+func permanentDeliveryError(err error) bool {
+	if errors.Is(err, transport.ErrResponseTooLarge) {
+		return true
+	}
+	if status, ok := errors.AsType[transport.StatusError](err); ok {
+		// 3xx — временный сбой: клиент не следует редиректам, а повторная доставка переотправит ответ.
+		return status >= http.StatusBadRequest && status < http.StatusInternalServerError &&
+			status != http.StatusRequestTimeout && status != http.StatusTooManyRequests
+	}
+	api, ok := errors.AsType[apiError](err)
+	if !ok {
+		return false
+	}
+	switch api.code {
+	case vkErrPermission, vkErrParam, vkErrBlockedUser, vkErrUserPrivacy:
+		return true
+	}
+	return false
 }
 
 func (b *Bot) handle(ctx context.Context, e event) error {

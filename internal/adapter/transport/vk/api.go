@@ -19,6 +19,11 @@ import (
 
 const randomIDHeadroom = 1 << 30
 
+// apiError — ошибка VK API с кодом; по коду транспорт отличает постоянные отказы доставки.
+type apiError struct{ code int }
+
+func (e apiError) Error() string { return fmt.Sprintf("VK API error %d", e.code) }
+
 // Send доставляет готовый ответ внешнему идентификатору пользователя без повторов поверх обычной
 // отправки.
 func (b *Bot) Send(ctx context.Context, externalID string, response command.Response) error {
@@ -183,7 +188,7 @@ func (b *Bot) call(ctx context.Context, method string, values url.Values, result
 		return fmt.Errorf("VK %s response: %w", method, decodeErr)
 	}
 	if reply.Error != nil {
-		return fmt.Errorf("VK %s: API error %d", method, reply.Error.Code)
+		return fmt.Errorf("VK %s: %w", method, apiError{code: reply.Error.Code})
 	}
 	if len(reply.Response) == 0 || (result != nil && json.Unmarshal(reply.Response, result) != nil) {
 		return transport.ErrProtocol

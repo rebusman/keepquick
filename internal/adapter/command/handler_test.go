@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -388,10 +389,11 @@ type commandEvent struct {
 }
 
 type commandRegistry struct {
-	replies map[commandEvent]usecase.CommandReply
-	pending map[commandEvent]bool
-	lease   time.Duration
-	failure error
+	replies     map[commandEvent]usecase.CommandReply
+	pending     map[commandEvent]bool
+	lease       time.Duration
+	failure     error
+	completeErr error
 }
 
 func (r *commandRegistry) ClaimCommand(
@@ -424,6 +426,9 @@ func (r *commandRegistry) CompleteCommand(
 	eventID string,
 	reply usecase.CommandReply,
 ) error {
+	if r.completeErr != nil {
+		return r.completeErr
+	}
 	if r.replies == nil {
 		r.replies = map[commandEvent]usecase.CommandReply{}
 	}
@@ -480,4 +485,26 @@ func TestVKCommandHeldReservationRetriesLater(t *testing.T) {
 	require.True(t, reply.RetryLater, "held reservation must ask the platform to retry")
 	require.Empty(t, reply.Parts)
 	require.Nil(t, reply.File)
+}
+
+func TestVKCommandSaveFailureRetriesLater(t *testing.T) {
+	for _, logger := range []*slog.Logger{nil, slog.New(slog.DiscardHandler)} {
+		registry := &commandRegistry{completeErr: errors.New("database unavailable")}
+		fake := &commands{}
+		h := command.New(
+			fake,
+			fake,
+			fake,
+			fake,
+			fake,
+			fake,
+			command.Options{Delivery: usecase.NewCommandDelivery(registry), Logger: logger},
+		)
+		reply := h.Handle(t.Context(), command.Request{
+			Platform: domain.PlatformVK, ExternalID: "12", Text: "help", SourceEventID: "21",
+		})
+		require.True(t, reply.RetryLater, "save failure must ask the platform to retry")
+		require.Empty(t, reply.Parts)
+		require.Nil(t, reply.File)
+	}
 }

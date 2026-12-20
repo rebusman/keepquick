@@ -1,7 +1,7 @@
-.PHONY: lint test-race test-db test-e2e test-integration vuln build migrate-up migrate-down migrate-status compose-up compose-down
+.PHONY: lint test test-race test-db test-e2e test-integration vuln build migrate-up migrate-down migrate-status compose-up compose-down
 
 # Тестовые наборы: обычные тесты — test-race, интеграционные тесты PostgreSQL — test-db,
-# сквозные — test-e2e, оба набора вместе — test-integration.
+# сквозные — test-e2e, оба набора вместе — test-integration, все наборы — test.
 TEST_DB_PKGS := ./internal/adapter/postgres ./internal/infra/migrate
 TEST_DB_CMD_PKG := ./cmd/keepquick
 TEST_DB_CMD_RUN := ^(TestMigrateUpPrintsVersion|TestRunMigrateOnStart|TestRunSweepsOrphanFiles)$
@@ -12,6 +12,9 @@ lint:
 
 vuln:
 	go tool -modfile=tools/govulncheck.mod govulncheck ./...
+
+# Все тесты: обычные, интеграционные и сквозные (нужен Docker).
+test: test-race test-integration
 
 test-race:
 	go test -race ./...
