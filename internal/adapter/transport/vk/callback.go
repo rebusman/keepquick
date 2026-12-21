@@ -173,7 +173,10 @@ func (b *Bot) handleMessage(ctx context.Context, e event) int {
 
 // Постоянные коды ошибок VK API: повторная доставка их не исправит.
 const (
+	vkErrAuth        = 5   // неверный access_token
 	vkErrPermission  = 7   // действие запрещено
+	vkErrGroupAuth   = 27  // ошибка авторизации группы
+	vkErrAppAuth     = 28  // ошибка авторизации приложения
 	vkErrParam       = 100 // неверный параметр запроса
 	vkErrBlockedUser = 901 // пользователь не принимает сообщения
 	vkErrUserPrivacy = 902 // настройки приватности запрещают отправку
@@ -195,7 +198,7 @@ func permanentDeliveryError(err error) bool {
 		return false
 	}
 	switch api.code {
-	case vkErrPermission, vkErrParam, vkErrBlockedUser, vkErrUserPrivacy:
+	case vkErrAuth, vkErrPermission, vkErrGroupAuth, vkErrAppAuth, vkErrParam, vkErrBlockedUser, vkErrUserPrivacy:
 		return true
 	}
 	return false

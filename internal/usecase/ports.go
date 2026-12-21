@@ -272,6 +272,7 @@ type ProcessedEventPurger interface {
 type CommandEvents interface {
 	// ClaimCommand резервирует событие на lease или возвращает сохранённый ответ.
 	ClaimCommand(ctx context.Context, owner int64, eventID string, lease time.Duration) (CommandClaim, error)
-	// CompleteCommand сохраняет ответ выполненной команды вместе с event_id.
-	CompleteCommand(ctx context.Context, owner int64, eventID string, reply CommandReply) error
+	// CompleteCommand сохраняет ответ выполненной команды вместе с event_id;
+	// устаревший claimedAt или отсутствующая запись → domain.ErrLeaseLost.
+	CompleteCommand(ctx context.Context, owner int64, eventID string, claimedAt time.Time, reply CommandReply) error
 }

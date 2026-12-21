@@ -424,6 +424,7 @@ func (r *commandRegistry) CompleteCommand(
 	_ context.Context,
 	owner int64,
 	eventID string,
+	_ time.Time,
 	reply usecase.CommandReply,
 ) error {
 	if r.completeErr != nil {

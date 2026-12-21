@@ -47,6 +47,7 @@ type fakeCommandEvents struct {
 	completeErr error
 	lease       time.Duration
 	completed   *CommandReply
+	claimedAt   time.Time
 	owner       int64
 	eventID     string
 }
@@ -65,9 +66,10 @@ func (f *fakeCommandEvents) CompleteCommand(
 	_ context.Context,
 	owner int64,
 	eventID string,
+	claimedAt time.Time,
 	reply CommandReply,
 ) error {
-	f.owner, f.eventID = owner, eventID
+	f.owner, f.eventID, f.claimedAt = owner, eventID, claimedAt
 	f.completed = &reply
 	return f.completeErr
 }
@@ -94,10 +96,18 @@ func TestCommandDelivery(t *testing.T) {
 	}
 
 	events.claimErr = nil
+	events.claim = CommandClaim{Admitted: true, ClaimedAt: time.Date(2025, 1, 10, 12, 0, 0, 0, time.UTC)}
+	claim, err = delivery.Begin(t.Context(), 17, "evt-1")
+	if err != nil || !claim.Admitted || !claim.ClaimedAt.Equal(events.claim.ClaimedAt) {
+		t.Fatalf("Begin = %+v, %v; want admitted with claim version", claim, err)
+	}
 	events.completeErr = errors.New("db down")
-	err = delivery.Complete(t.Context(), 17, "evt-1", *reply)
+	err = delivery.Complete(t.Context(), 17, "evt-1", claim.ClaimedAt, *reply)
 	if !errors.Is(err, events.completeErr) || events.completed == nil || events.completed.File.Name != "result.txt" {
 		t.Fatalf("Complete = %v, saved %+v", err, events.completed)
+	}
+	if !events.claimedAt.Equal(claim.ClaimedAt) {
+		t.Fatalf("Complete claimedAt = %v, want %v", events.claimedAt, claim.ClaimedAt)
 	}
 
 	empty := NewCommandDelivery(&fakeCommandEvents{claimErr: errors.New("must not call")})
@@ -105,7 +115,7 @@ func TestCommandDelivery(t *testing.T) {
 	if err != nil || !claim.Admitted {
 		t.Fatalf("Begin without event id = %+v, %v; want admitted", claim, err)
 	}
-	if err = empty.Complete(t.Context(), 17, "", *reply); err != nil {
+	if err = empty.Complete(t.Context(), 17, "", time.Time{}, *reply); err != nil {
 		t.Fatalf("Complete without event id: %v", err)
 	}
 }

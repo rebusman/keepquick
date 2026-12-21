@@ -168,7 +168,13 @@ func (h *Handler) vkCommand(ctx context.Context, req Request, owner int64, name,
 	response := h.dispatch(ctx, req, owner, name, arg)
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commandSaveTimeout)
 	defer cancel()
-	if err := h.opts.Delivery.Complete(saveCtx, owner, req.SourceEventID, storedReply(response)); err != nil {
+	if err := h.opts.Delivery.Complete(
+		saveCtx,
+		owner,
+		req.SourceEventID,
+		claim.ClaimedAt,
+		storedReply(response),
+	); err != nil {
 		if h.opts.Logger != nil {
 			h.opts.Logger.WarnContext(
 				ctx,

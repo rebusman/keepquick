@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"keepquick/internal/domain"
 	"keepquick/internal/usecase"
 )
 
@@ -46,7 +47,8 @@ func (r *ProcessedEventRepository) PurgeProcessedEvents(ctx context.Context, bef
 }
 
 // ClaimCommand резервирует событие команды на lease или возвращает сохранённый ответ;
-// устаревшее незавершённое резервирование можно захватить повторно.
+// устаревшее незавершённое резервирование можно захватить повторно. ClaimedAt — версия
+// резервирования: перезахват строго увеличивает её и отсекает запоздавшее сохранение.
 func (r *ProcessedEventRepository) ClaimCommand(
 	ctx context.Context,
 	owner int64,
@@ -54,6 +56,7 @@ func (r *ProcessedEventRepository) ClaimCommand(
 	lease time.Duration,
 ) (usecase.CommandClaim, error) {
 	var admitted bool
+	var claimedAt *time.Time
 	var responseJSON *string
 	err := querierFrom(ctx, r.pool).QueryRow(ctx, `
         WITH claimed AS (
@@ -64,16 +67,20 @@ func (r *ProcessedEventRepository) ClaimCommand(
             WHERE processed_events.meeting_id IS NULL
               AND processed_events.response IS NULL
               AND processed_events.claimed_at <= now() - ($3 * interval '1 microsecond')
-            RETURNING 1
+            RETURNING claimed_at
         )
         SELECT EXISTS (SELECT 1 FROM claimed),
+               (SELECT claimed_at FROM claimed),
                (SELECT response::text FROM processed_events
                 WHERE owner_id = $1 AND event_id = $2 AND meeting_id IS NULL)`,
-		owner, eventID, lease.Microseconds()).Scan(&admitted, &responseJSON)
+		owner, eventID, lease.Microseconds()).Scan(&admitted, &claimedAt, &responseJSON)
 	if err != nil {
 		return usecase.CommandClaim{}, fmt.Errorf("postgres: claim command: %w", err)
 	}
 	claim := usecase.CommandClaim{Admitted: admitted}
+	if claimedAt != nil {
+		claim.ClaimedAt = *claimedAt
+	}
 	if responseJSON == nil {
 		return claim, nil
 	}
@@ -86,23 +93,30 @@ func (r *ProcessedEventRepository) ClaimCommand(
 }
 
 // CompleteCommand сохраняет ответ выполненной команды вместе с event_id.
+// Ответ записывается только для текущего резервирования: устаревший claimedAt,
+// уже сохранённый ответ или удалённая запись дают 0 строк → domain.ErrLeaseLost.
 func (r *ProcessedEventRepository) CompleteCommand(
 	ctx context.Context,
 	owner int64,
 	eventID string,
+	claimedAt time.Time,
 	reply usecase.CommandReply,
 ) error {
 	raw, err := json.Marshal(reply)
 	if err != nil {
 		return fmt.Errorf("postgres: encode command reply: %w", err)
 	}
-	_, err = querierFrom(ctx, r.pool).Exec(ctx, `
+	tag, err := querierFrom(ctx, r.pool).Exec(ctx, `
         UPDATE processed_events
-        SET response = $3::jsonb, claimed_at = now()
-        WHERE owner_id = $1 AND event_id = $2 AND meeting_id IS NULL AND response IS NULL`,
-		owner, eventID, string(raw))
+        SET response = $3::jsonb
+        WHERE owner_id = $1 AND event_id = $2 AND meeting_id IS NULL
+          AND response IS NULL AND claimed_at = $4`,
+		owner, eventID, string(raw), claimedAt)
 	if err != nil {
 		return fmt.Errorf("postgres: complete command: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrLeaseLost
 	}
 	return nil
 }

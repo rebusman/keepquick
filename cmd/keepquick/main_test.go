@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -172,10 +173,62 @@ func TestPlatformDialRejectsSharedAddress(t *testing.T) {
 		"198.51.100.7:1",
 		"203.0.113.9:1",
 		"240.1.2.3:1",
+		"0.1.2.3:1",
+		"192.0.0.9:1",
+		"198.18.0.1:1",
+		"[2001:db8::1]:1",
+		"[64:ff9b::7f00:1]:1",
 	} {
 		conn, err := dialPublic(t.Context(), "tcp", address)
 		require.ErrorContains(t, err, "no reachable public platform address", address)
 		require.Nil(t, conn, address)
+	}
+}
+
+func TestNonPublicAddressCoversSpecialPrefixBoundaries(t *testing.T) {
+	for _, prefix := range specialPrefixes {
+		require.True(t, nonPublicAddress(prefix.Addr()), "start of %s must be rejected", prefix)
+		require.True(t, nonPublicAddress(lastPrefixAddr(prefix)), "end of %s must be rejected", prefix)
+	}
+}
+
+// lastPrefixAddr возвращает последний адрес префикса: все хостовые биты установлены.
+func lastPrefixAddr(prefix netip.Prefix) netip.Addr {
+	b := prefix.Addr().AsSlice()
+	for i := range b {
+		fixed := prefix.Bits() - i*8
+		switch {
+		case fixed >= 8:
+		case fixed <= 0:
+			b[i] = 0xff
+		default:
+			b[i] |= byte(0xff >> fixed)
+		}
+	}
+	if len(b) == 4 {
+		return netip.AddrFrom4([4]byte(b))
+	}
+	return netip.AddrFrom16([16]byte(b))
+}
+
+func TestNonPublicAddressAllowsPublicAddresses(t *testing.T) {
+	for _, address := range []string{
+		"8.8.8.8",
+		"1.1.1.1",
+		"93.184.216.34",
+		"100.128.0.1",
+		"192.0.1.1",
+		"192.0.3.1",
+		"198.17.255.255",
+		"198.20.0.1",
+		"203.0.114.1",
+		"2001:1::",
+		"2001:30::",
+		"64:ff9b:2::",
+		"2606:4700:4700::1111",
+		"2a00:1450:4001:81b::200e",
+	} {
+		require.False(t, nonPublicAddress(netip.MustParseAddr(address)), "%s must pass", address)
 	}
 }
 

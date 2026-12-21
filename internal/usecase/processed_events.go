@@ -43,9 +43,11 @@ type CommandFile struct {
 
 // CommandClaim — результат резервирования события команды.
 // Admitted означает, что команду нужно выполнить; Reply задан для уже сохранённого ответа.
+// ClaimedAt — версия текущего резервирования: Complete сохраняет ответ только для неё.
 type CommandClaim struct {
-	Admitted bool
-	Reply    *CommandReply
+	Admitted  bool
+	Reply     *CommandReply
+	ClaimedAt time.Time
 }
 
 // CommandDelivery выполняет обычную команду VK один раз на event_id и сохраняет ответ
@@ -88,17 +90,19 @@ func (c *CommandDelivery) Begin(ctx context.Context, owner int64, eventID string
 	return claim, nil
 }
 
-// Complete сохраняет ответ выполненной команды для повторной доставки.
+// Complete сохраняет ответ выполненной команды для повторной доставки;
+// claimedAt должен совпадать с версией резервирования из Begin.
 func (c *CommandDelivery) Complete(
 	ctx context.Context,
 	owner int64,
 	eventID string,
+	claimedAt time.Time,
 	reply CommandReply,
 ) error {
 	if eventID == "" {
 		return nil
 	}
-	if err := c.events.CompleteCommand(ctx, owner, eventID, reply); err != nil {
+	if err := c.events.CompleteCommand(ctx, owner, eventID, claimedAt, reply); err != nil {
 		return fmt.Errorf("complete command: %w", err)
 	}
 	return nil

@@ -187,6 +187,9 @@ func TestVKDeliveryFailureStatus(t *testing.T) {
 		{"http request timeout", http.StatusRequestTimeout, "", http.StatusServiceUnavailable},
 		{"api too many requests", http.StatusOK, `{"error":{"error_code":6}}`, http.StatusServiceUnavailable},
 		{"http forbidden", http.StatusForbidden, "", http.StatusOK},
+		{"api invalid token", http.StatusOK, `{"error":{"error_code":5}}`, http.StatusOK},
+		{"api group auth", http.StatusOK, `{"error":{"error_code":27}}`, http.StatusOK},
+		{"api app auth", http.StatusOK, `{"error":{"error_code":28}}`, http.StatusOK},
 		{"api permission denied", http.StatusOK, `{"error":{"error_code":7}}`, http.StatusOK},
 		{"api bad param", http.StatusOK, `{"error":{"error_code":100}}`, http.StatusOK},
 		{"api blocked user", http.StatusOK, `{"error":{"error_code":901}}`, http.StatusOK},
@@ -401,7 +404,13 @@ func (e *replayEvents) ClaimCommand(
 	return usecase.CommandClaim{Admitted: true}, nil
 }
 
-func (e *replayEvents) CompleteCommand(_ context.Context, _ int64, _ string, reply usecase.CommandReply) error {
+func (e *replayEvents) CompleteCommand(
+	_ context.Context,
+	_ int64,
+	_ string,
+	_ time.Time,
+	reply usecase.CommandReply,
+) error {
 	e.reply = &reply
 	return nil
 }
