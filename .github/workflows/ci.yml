@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Lint
+        run: make lint
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Unit tests with race detector
+        run: make test-race
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Integration and E2E tests
+        run: make test-integration
+
+  vuln:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: govulncheck
+        run: make vuln
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        speech: [mock, yandex, openai]
+        llm: [mock, openai]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build
+        run: make build
+      - name: Provider configuration check (SC-007)
+        env:
+          SPEECH_PROVIDER: ${{ matrix.speech }}
+          LLM_PROVIDER: ${{ matrix.llm }}
+          TELEGRAM_ENABLED: "true"
+          TELEGRAM_TOKEN: ci-dummy-token
+          DATABASE_URL: postgres://keepquick@127.0.0.1:1/keepquick
+          DB_QUERY_TIMEOUT: 2s
+          SPEECH_YANDEX_API_KEY: ci-dummy
+          SPEECH_YANDEX_FOLDER_ID: ci-dummy
+          LLM_BASE_URL: http://127.0.0.1:1/v1/chat/completions
+          LLM_API_KEY: ci-dummy
+          LLM_MODEL: ci-dummy
+        run: |
+          output=$(./bin/keepquick 2>&1 || true)
+          echo "$output"
+          if [ "$SPEECH_PROVIDER" = "openai" ]; then
+            # openai speech зарезервирован (раздел 9.2): сборка обязана отклонить его с именем параметра.
+            echo "$output" | grep -q '"error_code":"config_invalid"'
+            echo "$output" | grep -q '"parameter":"SPEECH_PROVIDER"'
+          else
+            if echo "$output" | grep -q '"error_code":"config_invalid"'; then
+              echo "provider configuration rejected" >&2
+              exit 1
+            fi
+            echo "$output" | grep -q '"error_code":"application_failed"'
+          fi
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build container image (no publish)
+        run: docker build -t keepquick:ci .
